@@ -183,21 +183,19 @@ export const WatchVideoViewport: React.FC<WatchVideoViewportProps> = ({
         <h3 className="mt-4 font-display text-base font-bold text-[#F4F3F0]">
           {track ? 'Audio-Only Engine Active' : 'No YouTube Stream Loaded'}
         </h3>
-        <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-[#8E929B]">
+        <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-[#9CA3AF]">
           {track
-            ? `"${track.title}" is running on the ${
-                track.source === 'synth' ? 'Built-In Synth Engine' : 'Local Audio Engine'
-              }. Search and play any song from the Stream tab to watch its video or pop out Picture-in-Picture.`
+            ? `"${track.title}" is audio-only. Search and play a music video from the Stream tab to watch or pop out Picture-in-Picture.`
             : 'Search and play a song in the Stream tab to watch its video here while keeping continuous background playback.'}
         </p>
         {onOpenStream && (
           <button
             type="button"
             onClick={onOpenStream}
-            className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#E11D48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] transition-colors cursor-pointer"
+            className="mt-4 inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#E11D48] px-5 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] transition-colors cursor-pointer"
           >
             <Radio className="h-3.5 w-3.5" />
-            <span>Browse YouTube Streams</span>
+            <span>Browse streams</span>
           </button>
         )}
       </div>
@@ -207,14 +205,13 @@ export const WatchVideoViewport: React.FC<WatchVideoViewportProps> = ({
   return (
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="h-2 w-2 shrink-0 rounded-full bg-[#E11D48] shadow-[0_0_8px_#E11D48]" />
-          <span className="truncate font-mono-tabular text-xs font-semibold text-[#D1D5DB]">
+        <div className="min-w-0">
+          <span className="truncate text-xs font-medium text-[#9CA3AF]">
             {isDocPipOpen
-              ? 'PLAYING IN FLOATING WINDOW'
+              ? 'Floating window'
               : isInAppPip
-              ? 'IN-APP FLOATING PiP'
-              : 'YOUTUBE VIDEO STREAM'}
+              ? 'In-app Picture-in-Picture'
+              : 'Video playback'}
           </span>
         </div>
 

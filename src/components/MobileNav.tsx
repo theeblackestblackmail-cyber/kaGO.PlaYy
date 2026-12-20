@@ -1,5 +1,5 @@
 import React from 'react';
-import { LayoutDashboard, Library, Radio, Search, Settings } from 'lucide-react';
+import { Home, Library, Radio, Search, Settings } from 'lucide-react';
 import type { ActiveTab } from '../types/audio';
 import { triggerHaptic } from '../utils/haptics';
 
@@ -13,11 +13,11 @@ const MOBILE_ITEMS: Array<{
   label: string;
   Icon: React.FC<{ className?: string }>;
 }> = [
-  { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+  { id: 'dashboard', label: 'Home', Icon: Home },
   { id: 'stream', label: 'Stream', Icon: Radio },
   { id: 'library', label: 'Library', Icon: Library },
-  { id: 'settings', label: 'Settings', Icon: Settings },
   { id: 'search', label: 'Search', Icon: Search },
+  { id: 'settings', label: 'Settings', Icon: Settings },
 ];
 
 export const MobileNav: React.FC<MobileNavProps> = ({ activeTab, onSelectTab }) => {
@@ -29,28 +29,33 @@ export const MobileNav: React.FC<MobileNavProps> = ({ activeTab, onSelectTab }) 
   return (
     <nav
       aria-label="Mobile navigation"
-      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-[#1F2129] bg-[#08090C]/95 backdrop-blur-md md:hidden pb-[env(safe-area-inset-bottom)]"
+      className="fixed inset-x-3 bottom-[max(0.55rem,env(safe-area-inset-bottom))] z-40 md:hidden"
     >
-      {MOBILE_ITEMS.map(({ id, label, Icon }) => {
-        const active = activeTab === id;
-        return (
-          <button
-            key={id}
-            type="button"
-            onClick={() => handleTap(id)}
-            className={`relative flex min-h-[52px] flex-col items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-              active ? 'text-[#FF4D6D]' : 'text-[#8E929B] hover:text-[#F4F3F0]'
-            }`}
-          >
-            <Icon
-              className={`h-5 w-5 transition-transform duration-150 ${
-                active ? 'text-[#E11D48] scale-110' : 'scale-100'
+      <div className="liquid-glass-dock grid grid-cols-5 items-center gap-0.5 rounded-[28px] p-1.5">
+        {MOBILE_ITEMS.map(({ id, label, Icon }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => handleTap(id)}
+              aria-current={active ? 'page' : undefined}
+              className={`relative z-10 flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-[22px] px-1 py-1 text-[11px] font-medium transition-all duration-200 cursor-pointer ${
+                active
+                  ? 'liquid-glass-lens text-[#F4F3F0]'
+                  : 'text-[#9CA3AF] hover:text-[#F4F3F0]'
               }`}
-            />
-            <span className="truncate max-w-full">{label}</span>
-          </button>
-        );
-      })}
+            >
+              <Icon
+                className={`h-[18px] w-[18px] transition-transform duration-200 ${
+                  active ? 'text-[#E11D48] scale-[1.06]' : 'scale-100'
+                }`}
+              />
+              <span className="truncate max-w-full whitespace-nowrap leading-none">{label}</span>
+            </button>
+          );
+        })}
+      </div>
     </nav>
   );
 };

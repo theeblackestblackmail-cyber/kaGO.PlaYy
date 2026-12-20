@@ -204,34 +204,30 @@ export const DownloadSheetModal: React.FC<DownloadSheetModalProps> = ({
       aria-label="Download options"
     >
       <div
-        className="w-full sm:max-w-lg bg-[#0D0E12] border-t sm:border border-white/10 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]"
+        className="liquid-glass-sheet kago-sheet-slide w-full sm:max-w-lg border-t sm:border border-white/15 rounded-t-[28px] sm:rounded-[28px] overflow-hidden flex flex-col max-h-[90dvh]"
         onClick={(e) => e.stopPropagation()}
       >
         {step === 'choice' ? (
           <>
             {/* Drag handle on mobile + Top bar */}
-            <div className="px-5 pt-3 pb-4 border-b border-white/[0.07]">
-              <div className="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-3 sm:hidden" />
+            <div className="px-5 pt-3 pb-4 border-b border-white/[0.08]">
+              <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-3 sm:hidden" />
               <div className="flex items-center gap-3.5">
-                <div className="w-13 h-13 rounded-xl bg-zinc-900 border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
+                <div className="w-12 h-12 rounded-xl bg-white/[0.06] overflow-hidden shrink-0 flex items-center justify-center">
                   {headerArtwork ? (
                     <img
                       src={headerArtwork}
                       alt={headerTitle}
+                      referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
                     />
                   ) : (
-                    <Music className="w-6 h-6 text-[#E11D48]" />
+                    <Music className="w-5 h-5 text-[#E11D48]" />
                   )}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E11D48]">
-                    {target.kind === 'collection'
-                      ? target.collectionType || 'Collection Download'
-                      : 'Stream Download'}
-                  </p>
-                  <h3 className="text-base font-bold text-white truncate">{headerTitle}</h3>
-                  <p className="text-xs text-zinc-400 truncate mt-0.5">
+                  <h3 className="text-base font-bold text-white truncate leading-tight">{headerTitle}</h3>
+                  <p className="text-xs text-zinc-400 truncate mt-1">
                     {headerArtist}
                     {target.kind === 'collection' && collectionCount > 0 && (
                       <span className="tabular-nums"> · {collectionCount} tracks</span>
@@ -242,9 +238,9 @@ export const DownloadSheetModal: React.FC<DownloadSheetModalProps> = ({
                   type="button"
                   onClick={onClose}
                   aria-label="Close download menu"
-                  className="w-10 h-10 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] text-zinc-300 flex items-center justify-center transition-colors shrink-0"
+                  className="liquid-glass-btn w-10 h-10 rounded-full text-zinc-300 hover:text-white flex items-center justify-center transition-colors shrink-0 cursor-pointer"
                 >
-                  <X className="w-4.5 h-4.5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
@@ -339,15 +335,9 @@ export const DownloadSheetModal: React.FC<DownloadSheetModalProps> = ({
                       <FolderDown className="w-5 h-5" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-white">Download Locally</span>
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                          MP3 · M4A · MP4
-                        </span>
-                      </div>
+                      <span className="text-sm font-semibold text-white">Download Locally</span>
                       <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                        Save audio or video files to your device Downloads folder with format
-                        quality options.
+                        Save MP3, M4A, or MP4 directly to your device Downloads folder.
                       </p>
                     </div>
                     <ChevronRight className="w-4.5 h-4.5 text-zinc-400 shrink-0" />
@@ -509,7 +499,7 @@ export const DownloadSheetModal: React.FC<DownloadSheetModalProps> = ({
             </div>
 
             {/* Sticky bottom Download button */}
-            <div className="p-4 border-t border-white/[0.07] bg-[#0D0E12] shrink-0">
+            <div className="p-4 border-t border-white/[0.08] shrink-0">
               <button
                 type="button"
                 disabled={isBusy || targetTracks.length === 0 || (!hasAnyVideoCapableTrack && selectedOption.category === 'video')}
@@ -517,7 +507,7 @@ export const DownloadSheetModal: React.FC<DownloadSheetModalProps> = ({
                   onDownloadLocally(targetTracks, selectedFormat);
                   onClose();
                 }}
-                className="w-full py-3.5 rounded-full bg-[#E11D48] hover:bg-[#be123c] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors min-h-[48px]"
+                className="w-full py-3.5 rounded-full bg-[#E11D48] hover:bg-[#be123c] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors min-h-[48px] cursor-pointer"
               >
                 <Download className="w-4 h-4" />
                 {target.kind === 'collection' && collectionCount > 1

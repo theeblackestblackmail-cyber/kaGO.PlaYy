@@ -1738,8 +1738,8 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
   const expandedBottomClass = isFullscreenOpen
     ? 'bottom-[calc(1.25rem+env(safe-area-inset-bottom))] md:bottom-6 md:right-6'
     : hasTrack
-      ? 'bottom-[calc(8.6rem+env(safe-area-inset-bottom))] md:bottom-[5.75rem] md:right-6'
-      : 'bottom-[calc(4.35rem+env(safe-area-inset-bottom))] md:bottom-6 md:right-6';
+      ? 'bottom-[calc(9.5rem+env(safe-area-inset-bottom))] md:bottom-[5.75rem] md:right-6'
+      : 'bottom-[calc(5.15rem+env(safe-area-inset-bottom))] md:bottom-6 md:right-6';
 
   if (!isOpen) {
     return (

@@ -3361,3 +3361,97 @@ test('parsePlaylistDirective and resolvePlaylistTracks build 20-song custom play
   assert.equal(titles.filter((t) => /God's Plan/i.test(t)).length, 1);
 });
 
+test('rankVerifiedAudioMirrorCandidates strips edition noise and returns ordered fallback mirrors', async () => {
+  const { rankVerifiedAudioMirrorCandidates } = await import('./streamDownloads');
+
+  const candidates = [
+    {
+      title: 'Drake - Started From The Bottom (Instrumental)',
+      artist: 'BeatMaker',
+      durationSec: 175,
+      streamUrl: 'https://example.com/inst',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Drake - Started From The Bottom',
+      artist: 'Pain 2 Power Records',
+      durationSec: 175,
+      streamUrl: 'https://example.com/sc-1',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Drake- Started From The Bottom',
+      artist: 'BEST RAP AND HIPHOP',
+      durationSec: 182,
+      streamUrl: 'https://example.com/sc-2',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Drake Started From The Bottom (Official)',
+      artist: 'Drake',
+      durationSec: 174,
+      streamUrl: 'https://example.com/audius',
+      provider: 'audius' as const,
+    },
+  ];
+
+  const ranked = rankVerifiedAudioMirrorCandidates(
+    candidates,
+    'Started From the Bottom (Deluxe)',
+    'Drake',
+    175
+  );
+
+  // Instrumental rejected, all 3 valid full-length matches ranked with Audius official first
+  assert.equal(ranked.length, 3);
+  assert.equal(ranked[0].streamUrl, 'https://example.com/audius');
+  assert.ok(ranked.slice(1).some((c) => c.streamUrl === 'https://example.com/sc-2'));
+  assert.ok(!ranked.some((c) => c.streamUrl === 'https://example.com/inst'));
+
+  // Edition word "Deluxe" must not block single-word title matching
+  const singleWordRanked = rankVerifiedAudioMirrorCandidates(
+    [
+      {
+        title: 'Blow - Wakadinali',
+        artist: 'Wakadinali',
+        durationSec: 270,
+        streamUrl: 'https://example.com/blow',
+        provider: 'soundcloud' as const,
+      },
+    ],
+    '"Blow" Deluxe',
+    'Wakadinali',
+    285
+  );
+  assert.equal(singleWordRanked.length, 1);
+  assert.equal(singleWordRanked[0].streamUrl, 'https://example.com/blow');
+});
+
+test('download pipeline enforces Node 22 res.close handling, SoundCloud CDN allowlist, and liquid glass nav', async () => {
+  const { readFileSync } = await import('node:fs');
+  const serverSrc = readFileSync('server.ts', 'utf8');
+  const mainActivitySrc = readFileSync('android-native/java/com/kagoplay/workstation/MainActivity.java', 'utf8');
+  const topBarSrc = readFileSync('src/components/TopBar.tsx', 'utf8');
+  const mobileNavSrc = readFileSync('src/components/MobileNav.tsx', 'utf8');
+  const cssSrc = readFileSync('src/index.css', 'utf8');
+
+  // Node 22 safe disconnect handlers (never abort ffmpeg on req.close)
+  assert.ok(!serverSrc.includes("req.on('close', () => abortController.abort())"));
+  assert.ok(serverSrc.includes("res.on('close', () => {"));
+  assert.ok(serverSrc.includes('rankVerifiedAudioMirrorCandidates('));
+  assert.ok(serverSrc.includes('userAgent: profile.ua'));
+
+  // Android native downloader permits SoundCloud CDN and matches Innertube UA
+  assert.ok(mainActivitySrc.includes('"sndcdn.com"'));
+  assert.ok(mainActivitySrc.includes('"soundcloud.cloud"'));
+  assert.ok(mainActivitySrc.includes('jsonBody.contains("\\"IOS\\"")'));
+
+  // Liquid Glass navigation & clean copy
+  assert.ok(cssSrc.includes('.liquid-glass-nav'));
+  assert.ok(cssSrc.includes('.liquid-glass-dock'));
+  assert.ok(topBarSrc.includes('liquid-glass-nav'));
+  assert.ok(!topBarSrc.includes('Built-In Stems'));
+  assert.ok(mobileNavSrc.includes('liquid-glass-dock'));
+});
+
+

@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  Disc,
   Disc3,
   FolderOpen,
   Mic2,
@@ -50,54 +49,48 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 }) => {
   const activeIsRunning = engine.isPlaying;
   const [deckMode, setDeckMode] = useState<'turntable' | 'video'>('turntable');
+  const currentTrack = engine.currentTrack;
 
   return (
-    <div className="space-y-6">
-      {/* Hero Workstation Card */}
-      <section className="rounded-xl border border-[#1F2129] bg-[#0D0E12] p-4 sm:p-6">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+    <div className="space-y-8">
+      {/* Editorial Now Playing Hero */}
+      <section className="rounded-3xl border border-white/[0.08] bg-[#0B0C11] p-5 sm:p-7">
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 font-mono-tabular text-xs text-[#8E929B]">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  activeIsRunning
-                    ? 'bg-[#E11D48] shadow-[0_0_8px_#E11D48]'
-                    : 'bg-[#4B5563]'
-                }`}
-              />
-              <span>
-                Active Channel {engine.activeChannel}
-                {engine.currentTrack ? ` · ${engine.currentTrack.title}` : ' · Ready'}
-                {engine.isCrossfading ? ' · Crossfading' : ''}
-              </span>
-            </div>
-            <h1 className="mt-1.5 font-display text-2xl sm:text-4xl font-extrabold tracking-tight text-[#F4F3F0] text-balance">
-              kaGO.PIaY Workstation
+            <p className="text-xs font-medium text-[#9CA3AF]">
+              {currentTrack
+                ? `${activeIsRunning ? 'Now playing' : 'Paused'} · ${currentTrack.artist}`
+                : storedTrackCount > 0
+                  ? `${storedTrackCount} ${storedTrackCount === 1 ? 'song' : 'songs'} in your library`
+                  : 'Your music, local and streamed'}
+            </p>
+            <h1 className="mt-1.5 font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-[#F4F3F0] text-balance leading-[1.05]">
+              {currentTrack ? currentTrack.title : 'Listen without limits.'}
             </h1>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => {
                 triggerHaptic('medium');
-                if (engine.currentTrack) {
+                if (currentTrack) {
                   onTogglePlay();
                 } else {
                   onQuickPlay();
                 }
               }}
-              className="inline-flex items-center gap-2.5 rounded-lg bg-[#E11D48] px-5 py-2.5 text-sm font-semibold text-white shadow-[0_0_20px_rgba(225,29,72,0.45)] hover:bg-[#BE123C] transition-colors whitespace-nowrap cursor-pointer"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#E11D48] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#BE123C] transition-colors whitespace-nowrap cursor-pointer"
             >
               {activeIsRunning ? (
                 <>
                   <Pause className="h-4 w-4 fill-current" />
-                  <span>Pause Engine</span>
+                  <span>Pause</span>
                 </>
               ) : (
                 <>
                   <Play className="h-4 w-4 fill-current" />
-                  <span>Quick Play</span>
+                  <span>{currentTrack ? 'Resume' : 'Play music'}</span>
                 </>
               )}
             </button>
@@ -108,33 +101,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 triggerHaptic('light');
                 onOpenDsp();
               }}
-              className="inline-flex items-center gap-2 rounded-lg border border-[#282B36] bg-[#14161D] px-4 py-2.5 text-sm font-semibold text-[#F4F3F0] hover:border-[#E11D48] transition-colors whitespace-nowrap cursor-pointer"
+              className="liquid-glass-btn inline-flex min-h-[44px] items-center gap-2 rounded-full px-5 py-2.5 text-sm font-medium text-[#F4F3F0] hover:text-white transition-colors whitespace-nowrap cursor-pointer"
             >
               <Sliders className="h-4 w-4 text-[#E11D48]" />
-              <span>Equalizer DSP</span>
+              <span>Equalizer</span>
             </button>
           </div>
         </div>
 
-        {/* 60fps Live Frequency Spectrum Visualizer */}
-        <div className="mt-5">
+        {/* Live Frequency Spectrum */}
+        <div className="mt-6">
           <SpectrumVisualizer isPlaying={activeIsRunning} dsp={dsp} />
         </div>
 
-        {/* 4 Quick-Action Cards Row */}
-        <div className="mt-5 grid grid-cols-1 min-[340px]:grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        {/* Clean Unboxed Quick Actions Strip */}
+        <div className="mt-6 grid grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-2 border-t border-white/[0.07] pt-4">
           <button
             type="button"
             onClick={() => {
               triggerHaptic('light');
               onPickSong();
             }}
-            className="kago-press-subtle flex items-center gap-3 rounded-lg border border-[#222530] bg-[#13151C] px-3.5 py-3 text-left hover:border-[#E11D48]/60 transition-colors cursor-pointer"
+            className="kago-press-subtle flex min-h-[48px] items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-white/[0.04] transition-colors cursor-pointer"
           >
-            <Music className="h-5 w-5 shrink-0 text-[#E11D48]" />
+            <Music className="h-4 w-4 shrink-0 text-[#E11D48]" />
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Pick Song</div>
-              <div className="text-xs text-[#8E929B] truncate">Local audio</div>
+              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Add song</div>
+              <div className="text-xs text-[#9CA3AF] truncate">From device</div>
             </div>
           </button>
 
@@ -144,12 +137,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               triggerHaptic('light');
               onPickFolder();
             }}
-            className="kago-press-subtle flex items-center gap-3 rounded-lg border border-[#222530] bg-[#13151C] px-3.5 py-3 text-left hover:border-[#E11D48]/60 transition-colors cursor-pointer"
+            className="kago-press-subtle flex min-h-[48px] items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-white/[0.04] transition-colors cursor-pointer"
           >
-            <FolderOpen className="h-5 w-5 shrink-0 text-[#E11D48]" />
+            <FolderOpen className="h-4 w-4 shrink-0 text-[#E11D48]" />
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Pick Folder</div>
-              <div className="text-xs text-[#8E929B] truncate">Scan folder</div>
+              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Import folder</div>
+              <div className="text-xs text-[#9CA3AF] truncate">Batch scan</div>
             </div>
           </button>
 
@@ -159,12 +152,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               triggerHaptic('light');
               onNavigate('stream');
             }}
-            className="kago-press-subtle flex items-center gap-3 rounded-lg border border-[#222530] bg-[#13151C] px-3.5 py-3 text-left hover:border-[#E11D48]/60 transition-colors cursor-pointer"
+            className="kago-press-subtle flex min-h-[48px] items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-white/[0.04] transition-colors cursor-pointer"
           >
-            <Radio className="h-5 w-5 shrink-0 text-[#E11D48]" />
+            <Radio className="h-4 w-4 shrink-0 text-[#E11D48]" />
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Free Stream</div>
-              <div className="text-xs text-[#8E929B] truncate">Open tracks</div>
+              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Stream</div>
+              <div className="text-xs text-[#9CA3AF] truncate">Search online</div>
             </div>
           </button>
 
@@ -174,26 +167,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               triggerHaptic('light');
               onNavigate('lyrics');
             }}
-            className="kago-press-subtle flex items-center gap-3 rounded-lg border border-[#222530] bg-[#13151C] px-3.5 py-3 text-left hover:border-[#E11D48]/60 transition-colors cursor-pointer"
+            className="kago-press-subtle flex min-h-[48px] items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-white/[0.04] transition-colors cursor-pointer"
           >
-            <Mic2 className="h-5 w-5 shrink-0 text-[#E11D48]" />
+            <Mic2 className="h-4 w-4 shrink-0 text-[#E11D48]" />
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Sync Lyrics</div>
-              <div className="text-xs text-[#8E929B] truncate">LRC timing</div>
+              <div className="text-sm font-semibold text-[#F4F3F0] truncate">Lyrics</div>
+              <div className="text-xs text-[#9CA3AF] truncate">Synced view</div>
             </div>
           </button>
         </div>
       </section>
 
-      {/* Turntable / Watch Video and Telemetry Split */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Left (wider): Turntable + Watch Video Tab */}
-        <div className="lg:col-span-7 rounded-xl border border-[#1F2129] bg-[#0D0E12] p-4 sm:p-5 flex flex-col justify-between gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2028] pb-3">
+      {/* Player Stage + Sound Profile */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        {/* Left: Turntable / Video Stage */}
+        <div className="lg:col-span-7 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div
               role="tablist"
               aria-label="Deck display mode"
-              className="inline-flex items-center gap-1 rounded-lg border border-[#222530] bg-[#090A0E] p-1"
+              className="liquid-glass-pill-rail inline-flex items-center gap-1 rounded-full p-1"
             >
               <button
                 type="button"
@@ -203,13 +196,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   triggerHaptic('light');
                   setDeckMode('turntable');
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
                   deckMode === 'turntable'
-                    ? 'bg-[#E11D48] text-white shadow-[0_0_12px_rgba(225,29,72,0.4)]'
-                    : 'text-[#8E929B] hover:text-white'
+                    ? 'liquid-glass-lens text-[#F4F3F0]'
+                    : 'text-[#9CA3AF] hover:text-[#F4F3F0]'
                 }`}
               >
-                <Disc3 className="h-3.5 w-3.5" />
+                <Disc3 className="h-3.5 w-3.5 text-[#E11D48]" />
                 <span>Turntable</span>
               </button>
 
@@ -221,36 +214,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   triggerHaptic('light');
                   setDeckMode('video');
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
                   deckMode === 'video'
-                    ? 'bg-[#E11D48] text-white shadow-[0_0_12px_rgba(225,29,72,0.4)]'
-                    : 'text-[#8E929B] hover:text-white'
+                    ? 'liquid-glass-lens text-[#F4F3F0]'
+                    : 'text-[#9CA3AF] hover:text-[#F4F3F0]'
                 }`}
               >
-                <Video className="h-3.5 w-3.5" />
-                <span>Watch Video</span>
-                {engine.currentTrack?.youtubeId && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#FDA4AF]" />
-                )}
+                <Video className="h-3.5 w-3.5 text-[#E11D48]" />
+                <span>Video</span>
               </button>
             </div>
 
-            {engine.currentTrack?.youtubeId && deckMode === 'turntable' && (
-              <span className="font-mono-tabular text-[11px] text-[#8E929B]">
-                Background audio active
-              </span>
+            {currentTrack?.youtubeId && deckMode === 'turntable' && (
+              <span className="text-xs text-[#9CA3AF]">Video ready</span>
             )}
           </div>
 
-          <div className="flex-1 flex flex-col justify-center">
+          <div className="rounded-3xl border border-white/[0.08] bg-[#0B0C11] p-4 sm:p-6">
             {deckMode === 'turntable' ? (
               <div className="kago-panel-enter">
                 <VinylTurntable
-                  track={engine.currentTrack}
+                  track={currentTrack}
                   isPlaying={activeIsRunning}
                   onTogglePlay={() => {
                     triggerHaptic('light');
-                    if (engine.currentTrack) {
+                    if (currentTrack) {
                       onTogglePlay();
                     } else {
                       onQuickPlay();
@@ -260,7 +248,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             ) : (
               <WatchVideoViewport
-                track={engine.currentTrack}
+                track={currentTrack}
                 isPlaying={activeIsRunning}
                 currentTime={engine.currentTime}
                 zIndex={30}
@@ -272,91 +260,72 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        {/* Right: Audio Engine Status */}
-        <div className="lg:col-span-5 rounded-xl border border-[#1F2129] bg-[#0D0E12] p-5 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between border-b border-[#1E2028] pb-3.5">
-              <h2 className="font-display text-base font-bold text-[#F4F3F0]">
-                Audio Engine Status
-              </h2>
-              <span className="font-mono-tabular text-xs font-semibold text-[#FF4D6D]">
-                {activeIsRunning ? 'RUNNING' : 'IDLE'}
-              </span>
-            </div>
+        {/* Right: Clean Sound Settings Summary */}
+        <div className="lg:col-span-5 space-y-4">
+          <div className="flex items-center justify-between min-h-[44px]">
+            <h2 className="font-display text-lg font-bold text-[#F4F3F0]">Sound profile</h2>
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light');
+                onOpenDsp();
+              }}
+              className="text-xs font-semibold text-[#FF4D6D] hover:underline cursor-pointer whitespace-nowrap"
+            >
+              Tune audio
+            </button>
+          </div>
 
-            <dl className="mt-3 divide-y divide-[#1A1C24] text-sm">
-              <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#8E929B]">Synced Channels</dt>
-                <dd className="font-mono-tabular font-semibold text-[#F4F3F0]">
-                  {engine.syncedChannels} Channels (A / B)
-                </dd>
+          <div className="rounded-3xl border border-white/[0.08] bg-[#0B0C11] px-5 py-2 sm:px-6">
+            <dl className="divide-y divide-white/[0.07] text-sm">
+              <div className="flex items-center justify-between py-3.5">
+                <dt className="text-[#9CA3AF]">EQ preset</dt>
+                <dd className="font-semibold text-[#F4F3F0]">{dsp.preset}</dd>
               </div>
-              <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#8E929B]">Active Channel</dt>
-                <dd className="font-mono-tabular font-semibold text-[#FF4D6D]">
-                  Channel {engine.activeChannel}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#8E929B]">Crossfade Duration</dt>
-                <dd className="font-mono-tabular font-semibold text-[#F4F3F0]">
-                  {dsp.crossfadeSeconds <= 0 ? 'Off (0s)' : `${dsp.crossfadeSeconds.toFixed(1)}s`}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#8E929B]">Sample Rate</dt>
-                <dd className="font-mono-tabular font-semibold text-[#F4F3F0]">
-                  {engine.sampleRate} Hz
-                </dd>
-              </div>
-              <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#8E929B]">Active EQ Preset</dt>
-                <dd className="font-mono-tabular font-semibold text-[#F4F3F0]">{dsp.preset}</dd>
-              </div>
-              <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#8E929B]">80 Hz Bass Boost</dt>
+              <div className="flex items-center justify-between py-3.5">
+                <dt className="text-[#9CA3AF]">Bass boost</dt>
                 <dd
                   className={`font-mono-tabular font-semibold ${
-                    dsp.bassBoostEnabled ? 'text-[#FF4D6D]' : 'text-[#8E929B]'
+                    dsp.bassBoostEnabled ? 'text-[#FF4D6D]' : 'text-[#9CA3AF]'
                   }`}
                 >
-                  {dsp.bassBoostEnabled ? `Active (+${dsp.bassBoostDb} dB)` : 'Bypass'}
+                  {dsp.bassBoostEnabled ? `+${dsp.bassBoostDb} dB` : 'Off'}
                 </dd>
               </div>
-              <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#8E929B]">Stored Tracks</dt>
+              <div className="flex items-center justify-between py-3.5">
+                <dt className="text-[#9CA3AF]">Crossfade</dt>
+                <dd className="font-mono-tabular font-semibold text-[#F4F3F0]">
+                  {dsp.crossfadeSeconds <= 0 ? 'Off' : `${dsp.crossfadeSeconds.toFixed(1)}s`}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-3.5">
+                <dt className="text-[#9CA3AF]">Sample rate</dt>
+                <dd className="font-mono-tabular font-semibold text-[#F4F3F0]">
+                  {(engine.sampleRate / 1000).toFixed(1)} kHz
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-3.5">
+                <dt className="text-[#9CA3AF]">Saved tracks</dt>
                 <dd className="font-mono-tabular font-semibold text-[#F4F3F0]">
                   {storedTrackCount}
                 </dd>
               </div>
             </dl>
           </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('light');
-              onOpenDsp();
-            }}
-            className="mt-5 flex w-full items-center justify-center gap-2 rounded-lg border border-[#2A2D39] bg-[#14161D] py-2.5 text-sm font-semibold text-[#F4F3F0] hover:border-[#E11D48] hover:text-white transition-colors cursor-pointer"
-          >
-            <Sliders className="h-4 w-4 text-[#E11D48]" />
-            <span>Adjust Equalizer &amp; Filter Sliders</span>
-          </button>
         </div>
       </section>
 
-      {/* Quick Library Tracks */}
-      <section>
-        <div className="mb-3.5 flex items-center justify-between">
+      {/* Recently Saved / Local Library */}
+      <section className="space-y-4">
+        <div className="flex items-end justify-between gap-4">
           <div>
-            <h2 className="font-display text-lg font-bold text-[#F4F3F0]">
-              Your Offline &amp; Saved Music
+            <h2 className="font-display text-xl font-bold text-[#F4F3F0]">
+              Recently added
             </h2>
-            <p className="text-xs text-[#8E929B]">
+            <p className="mt-0.5 text-xs text-[#9CA3AF]">
               {recentTracks.length > 0
-                ? 'Jump back into your imported songs, folders, or saved playlists'
-                : 'Import your own songs or folders, or explore live music in the Stream tab'}
+                ? 'Jump straight back into your offline downloads and local music'
+                : 'Add local songs or save streams for offline listening'}
             </p>
           </div>
           {recentTracks.length > 0 && (
@@ -368,37 +337,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               }}
               className="text-xs font-semibold text-[#FF4D6D] hover:underline cursor-pointer whitespace-nowrap"
             >
-              Open Library
+              See all
             </button>
           )}
         </div>
 
         {recentTracks.length === 0 ? (
-          <div className="flex flex-col items-start justify-between gap-4 rounded-xl border border-[#1F2129] bg-[#0D0E12] p-5 sm:flex-row sm:items-center">
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#252834] bg-[#14161E] text-[#E11D48]">
-                <Music className="h-5 w-5" />
-              </div>
-              <div>
-                <h3 className="font-display text-sm font-bold text-[#F4F3F0]">
-                  Library is ready for your songs
-                </h3>
-                <p className="mt-0.5 text-xs text-[#8E929B]">
-                  No preloaded sample tracks. Upload a music folder, pick songs, or stream online.
-                </p>
-              </div>
+          <div className="flex flex-col items-start justify-between gap-4 rounded-3xl border border-white/[0.08] bg-[#0B0C11] p-6 sm:flex-row sm:items-center">
+            <div className="max-w-md">
+              <h3 className="font-display text-base font-bold text-[#F4F3F0]">
+                Your library is empty
+              </h3>
+              <p className="mt-1 text-xs leading-relaxed text-[#9CA3AF]">
+                Import songs or a folder from your device, or search and stream music online.
+              </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
                 onClick={() => {
                   triggerHaptic('light');
                   onPickFolder();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#282B36] bg-[#14161D] px-3.5 py-2 text-xs font-semibold text-[#F4F3F0] hover:border-[#E11D48] cursor-pointer whitespace-nowrap"
+                className="liquid-glass-btn inline-flex min-h-[42px] items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold text-[#F4F3F0] cursor-pointer whitespace-nowrap"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-[#E11D48]" />
-                <span>Upload Folder</span>
+                <span>Import folder</span>
               </button>
               <button
                 type="button"
@@ -406,79 +370,94 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   triggerHaptic('light');
                   onNavigate('stream');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] cursor-pointer whitespace-nowrap"
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#E11D48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] cursor-pointer whitespace-nowrap"
               >
                 <Radio className="h-3.5 w-3.5" />
-                <span>Explore Stream</span>
+                <span>Explore stream</span>
               </button>
             </div>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {recentTracks.slice(0, 4).map((track) => {
-              const isCurrent = engine.currentTrack?.id === track.id;
-              const isTrackPlaying = isCurrent && engine.isPlaying;
+          <div className="divide-y divide-white/[0.07] rounded-3xl border border-white/[0.08] bg-[#0B0C11] overflow-hidden">
+            {recentTracks.slice(0, 6).map((track) => {
+              const isCurrent = currentTrack?.id === track.id;
+              const isTrackPlaying = isCurrent && activeIsRunning;
 
               return (
                 <div
                   key={track.id}
-                  className={`flex flex-col justify-between rounded-xl border p-4 transition-colors ${
-                    isCurrent
-                      ? 'border-[#E11D48] bg-[#13090E]'
-                      : 'border-[#1F2129] bg-[#0D0E12] hover:border-[#323646]'
+                  onClick={() => {
+                    triggerHaptic('selection');
+                    if (isCurrent) {
+                      onTogglePlay();
+                    } else {
+                      onPlayTrack(track);
+                    }
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      if (isCurrent) onTogglePlay();
+                      else onPlayTrack(track);
+                    }
+                  }}
+                  className={`flex items-center gap-3.5 px-4 py-3 sm:px-5 transition-colors cursor-pointer ${
+                    isCurrent ? 'bg-[#E11D48]/[0.08]' : 'hover:bg-white/[0.035]'
                   }`}
                 >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono-tabular text-xs text-[#8E929B]">
-                        {track.folderPath || track.album || 'Saved Track'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('selection');
-                          if (isCurrent) {
-                            onTogglePlay();
-                          } else {
-                            onPlayTrack(track);
-                          }
-                        }}
-                        aria-label={isTrackPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer ${
-                          isTrackPlaying
-                            ? 'bg-[#E11D48] text-white shadow-[0_0_14px_rgba(225,29,72,0.55)]'
-                            : 'border border-[#2A2D39] bg-[#161820] text-[#F4F3F0] hover:border-[#E11D48]'
-                        }`}
-                      >
-                        {isTrackPlaying ? (
-                          <Pause className="h-4 w-4 fill-current" />
-                        ) : (
-                          <Play className="h-4 w-4 fill-current ml-0.5" />
-                        )}
-                      </button>
-                    </div>
-
-                    <div className="mt-3 flex items-center gap-3">
-                      {track.artworkUrl ? (
-                        <img
-                          src={track.artworkUrl}
-                          alt={track.title}
-                          referrerPolicy="no-referrer"
-                          className="h-11 w-11 shrink-0 rounded-md object-cover border border-[#252834]"
-                        />
-                      ) : (
-                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md bg-[#161820]">
-                          <Disc className="h-5 w-5 text-[#E11D48]" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <h3 className="font-display text-sm font-bold text-[#F4F3F0] truncate">
-                          {track.title}
-                        </h3>
-                        <p className="text-xs text-[#8E929B] truncate">{track.artist}</p>
-                      </div>
-                    </div>
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white/[0.06]">
+                    {track.artworkUrl ? (
+                      <img
+                        src={track.artworkUrl}
+                        alt={track.title}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <Music className="h-5 w-5 text-[#E11D48]" />
+                    )}
                   </div>
+
+                  <div className="min-w-0 flex-1">
+                    <h3
+                      className={`truncate text-sm font-semibold ${
+                        isCurrent ? 'text-[#FF4D6D]' : 'text-[#F4F3F0]'
+                      }`}
+                    >
+                      {track.title}
+                    </h3>
+                    <p className="mt-0.5 truncate text-xs text-[#9CA3AF]">
+                      {track.artist}
+                      {track.album && track.album !== 'YouTube Music Stream' ? ` · ${track.album}` : ''}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      triggerHaptic('selection');
+                      if (isCurrent) {
+                        onTogglePlay();
+                      } else {
+                        onPlayTrack(track);
+                      }
+                    }}
+                    aria-label={isTrackPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                      isTrackPlaying
+                        ? 'bg-[#E11D48] text-white'
+                        : 'bg-white/[0.06] text-[#F4F3F0] hover:bg-white/[0.12]'
+                    }`}
+                  >
+                    {isTrackPlaying ? (
+                      <Pause className="h-4 w-4 fill-current" />
+                    ) : (
+                      <Play className="h-4 w-4 fill-current ml-0.5" />
+                    )}
+                  </button>
                 </div>
               );
             })}

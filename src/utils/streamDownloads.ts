@@ -256,6 +256,20 @@ const MIRROR_STOP_WORDS = new Set([
   'topic',
   'explicit',
   'clean',
+  'deluxe',
+  'remaster',
+  'remastered',
+  'single',
+  'bonus',
+  'expanded',
+  'edition',
+  'radio',
+  'edit',
+  'full',
+  'original',
+  'mono',
+  'stereo',
+  'hd',
 ]);
 
 const MIRROR_VARIANT_TOKENS = [
@@ -284,15 +298,15 @@ function extractSignificantTokens(input: string): string[] {
     .filter((w) => w.length >= 2 && !MIRROR_STOP_WORDS.has(w));
 }
 
-export function pickVerifiedAudioMirrorCandidate(
+export function rankVerifiedAudioMirrorCandidates(
   candidates: AudioMirrorCandidate[],
   targetTitle: string,
   targetArtist: string,
   expectedDurationSec?: number
-): AudioMirrorCandidate | null {
+): AudioMirrorCandidate[] {
   const titleTokens = extractSignificantTokens(targetTitle);
   const artistTokens = extractSignificantTokens(targetArtist);
-  if (titleTokens.length === 0) return null;
+  if (titleTokens.length === 0) return [];
 
   const targetLower = `${targetTitle} ${targetArtist}`.toLowerCase();
   const safeExpectedDur =
@@ -300,14 +314,14 @@ export function pickVerifiedAudioMirrorCandidate(
       ? expectedDurationSec
       : 0;
 
-  let best: { candidate: AudioMirrorCandidate; score: number } | null = null;
+  const ranked: Array<{ candidate: AudioMirrorCandidate; score: number }> = [];
 
   for (const cand of candidates) {
     if (!cand.streamUrl || !cand.title) continue;
     if (!Number.isFinite(cand.durationSec) || cand.durationSec < 45) continue;
 
     if (safeExpectedDur > 0) {
-      const tolerance = Math.max(25, Math.round(safeExpectedDur * 0.3));
+      const tolerance = Math.max(30, Math.round(safeExpectedDur * 0.35));
       if (Math.abs(cand.durationSec - safeExpectedDur) > tolerance) {
         continue;
       }
@@ -337,12 +351,26 @@ export function pickVerifiedAudioMirrorCandidate(
       score += Math.max(0, 25 - diff);
     }
 
-    if (!best || score > best.score) {
-      best = { candidate: cand, score };
-    }
+    ranked.push({ candidate: cand, score });
   }
 
-  return best ? best.candidate : null;
+  ranked.sort((a, b) => b.score - a.score);
+  return ranked.map((entry) => entry.candidate);
+}
+
+export function pickVerifiedAudioMirrorCandidate(
+  candidates: AudioMirrorCandidate[],
+  targetTitle: string,
+  targetArtist: string,
+  expectedDurationSec?: number
+): AudioMirrorCandidate | null {
+  const ranked = rankVerifiedAudioMirrorCandidates(
+    candidates,
+    targetTitle,
+    targetArtist,
+    expectedDurationSec
+  );
+  return ranked[0] ?? null;
 }
 
 class HtmlResponseFallbackError extends Error {
@@ -627,7 +655,7 @@ async function fetchBlobWithProgress(
       const percent =
         totalHeader > 0
           ? Math.min(99, Math.round((loadedBytes / totalHeader) * 100))
-          : Math.min(92, Math.round(loadedBytes / 65536) + 12);
+          : Math.min(94, Math.round(12 + 82 * (1 - Math.exp(-loadedBytes / 2_800_000))));
       onProgress?.({
         percent,
         loadedBytes,
@@ -642,7 +670,7 @@ async function fetchBlobWithProgress(
     combined.set(part, pos);
     pos += part.byteLength;
   }
-  const blob = new Blob([combined.slice()], { type: contentType });
+  const blob = new Blob([combined as unknown as BlobPart], { type: contentType });
   onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
   return blob;
 }
@@ -748,10 +776,12 @@ export async function downloadTrackToAppStorage(
         const bytes = readCachedDownloadBytes(nativeCached.requestId, nativeCached.totalBytes);
         if (bytes && bytes.byteLength > 4096) {
           const mime = resolved.audioExt === 'webm' ? 'audio/webm' : resolved.audioExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
-          downloadedBlob = new Blob([bytes.slice()], { type: mime });
+          downloadedBlob = new Blob([bytes as unknown as BlobPart], { type: mime });
           formatLabel = resolved.audioExt === 'webm' ? 'OPUS Audio' : resolved.audioExt === 'mp3' ? 'MP3 Audio' : 'M4A 128K';
           onProgress?.({ percent: 100, loadedBytes: downloadedBlob.size, totalBytes: downloadedBlob.size });
         }
+      } else if (nativeCached.error && !lastError) {
+        lastError = nativeCached.error;
       }
     }
   }
@@ -766,19 +796,30 @@ export async function downloadTrackToAppStorage(
         const directBlob = await fetchBlobWithProgress(directAudioUrl, 'audio/mpeg', onProgress);
         if (directBlob.size >= 4096 && !directBlob.type.toLowerCase().includes('text/html')) {
           downloadedBlob = directBlob;
-          formatLabel = 'MP3 Audio';
+          formatLabel = directBlob.type.includes('mp4') ? 'M4A 128K' : 'MP3 Audio';
         }
-      } catch {
+      } catch (directErr) {
         if (track.streamUrl && track.streamUrl.startsWith('http')) {
-          const fallbackBlob = await fetchBlobWithProgress(
-            `/api/stream/proxy?url=${encodeURIComponent(track.streamUrl)}`,
-            'audio/mpeg',
-            onProgress
-          ).catch(() => null);
-          if (fallbackBlob && fallbackBlob.size >= 4096 && !fallbackBlob.type.toLowerCase().includes('text/html')) {
-            downloadedBlob = fallbackBlob;
-            formatLabel = 'MP3 Audio';
+          try {
+            const fallbackBlob = await fetchBlobWithProgress(
+              `/api/stream/proxy?url=${encodeURIComponent(track.streamUrl)}`,
+              'audio/mpeg',
+              onProgress
+            );
+            if (fallbackBlob.size >= 4096 && !fallbackBlob.type.toLowerCase().includes('text/html')) {
+              downloadedBlob = fallbackBlob;
+              formatLabel = fallbackBlob.type.includes('mp4') ? 'M4A 128K' : 'MP3 Audio';
+            }
+          } catch (proxyErr) {
+            if (!lastError) {
+              lastError =
+                (proxyErr instanceof Error && proxyErr.message) ||
+                (directErr instanceof Error && directErr.message) ||
+                null;
+            }
           }
+        } else if (!lastError && directErr instanceof Error && directErr.message) {
+          lastError = directErr.message;
         }
       }
     }

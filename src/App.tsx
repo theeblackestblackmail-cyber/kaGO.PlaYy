@@ -1263,8 +1263,18 @@ export default function App() {
           );
           savedCount++;
           lastTitle = downloadedTrack.title;
-        } catch {
+        } catch (err) {
           failedCount++;
+          if (tracksToDownload.length === 1) {
+            setActiveDownload(null);
+            showDownloadToast(
+              err instanceof Error && err.message
+                ? err.message
+                : 'Could not save offline download right now. Please try again.',
+              true
+            );
+            return;
+          }
         }
       }
 
@@ -1503,7 +1513,7 @@ export default function App() {
         className="hidden"
       />
 
-      <main className="mx-auto max-w-[1440px] px-3.5 py-4 sm:px-6 sm:py-6 lg:px-8 pb-[calc(9.5rem+env(safe-area-inset-bottom))] md:pb-28">
+      <main className="mx-auto max-w-[1440px] px-3.5 py-5 sm:px-6 sm:py-7 lg:px-8 pb-[calc(10.5rem+env(safe-area-inset-bottom))] md:pb-32">
         {folderImportStatus && (
           <div className="mb-4 kago-panel-enter rounded-xl border border-[#E11D48]/50 bg-[#15090E] px-4 py-2.5 font-mono-tabular text-xs text-[#FDA4AF]">
             {folderImportStatus}
@@ -1768,7 +1778,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-[calc(8.75rem+env(safe-area-inset-bottom))] md:bottom-24 left-3 right-3 sm:left-auto sm:right-6 sm:w-[22rem] z-[95] rounded-xl border border-white/15 bg-[#0D0E12]/95 px-4 py-3 shadow-2xl backdrop-blur-md"
+          className="liquid-glass-sheet fixed bottom-[calc(9.75rem+env(safe-area-inset-bottom))] md:bottom-24 left-3 right-3 sm:left-auto sm:right-6 sm:w-[22rem] z-[95] rounded-2xl px-4 py-3"
         >
           {activeDownload ? (
             <div className="space-y-2">
@@ -1840,7 +1850,7 @@ export default function App() {
           aria-live="assertive"
           aria-labelledby="poor-conn-title"
           data-testid="poor-connection-offline-prompt"
-          className="kago-sheet-slide fixed bottom-[calc(8.75rem+env(safe-area-inset-bottom))] md:bottom-24 left-3 right-3 sm:left-auto sm:right-6 sm:w-[24rem] z-[85] rounded-xl border border-[#E11D48]/60 bg-[#0D0F15]/95 p-4 shadow-[0_20px_50px_rgba(0,0,0,0.9)] backdrop-blur-md"
+          className="liquid-glass-sheet kago-sheet-slide fixed bottom-[calc(9.75rem+env(safe-area-inset-bottom))] md:bottom-24 left-3 right-3 sm:left-auto sm:right-6 sm:w-[24rem] z-[85] rounded-2xl border border-[#E11D48]/45 p-4"
         >
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#E11D48]/40 bg-[#E11D48]/15 text-[#FF4D6D]">

@@ -576,7 +576,7 @@ export function syncNativeNowPlaying(params: {
     window.KaGoNative.updateNowPlaying(
       params.title || 'kaGO.PIaY',
       params.artist || 'Unknown Artist',
-      params.album || 'kaGO.PIaY Workstation',
+      params.album || 'kaGO.PIaY',
       Math.max(0, Math.round((params.durationSeconds || 0) * 1000)),
       Math.max(0, Math.round((params.currentTimeSeconds || 0) * 1000)),
       Boolean(params.isPlaying),

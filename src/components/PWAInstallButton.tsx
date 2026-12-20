@@ -36,7 +36,7 @@ export const PWAInstallButton: React.FC = () => {
           aria-modal="true"
           aria-labelledby="pwa-install-title"
         >
-          <div className="w-full max-w-md rounded-xl border border-[#1F2129] bg-[#0D0E12] p-6">
+          <div className="liquid-glass-sheet kago-sheet-slide w-full max-w-md rounded-3xl p-6">
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-center gap-3">
                 <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#282B36] bg-[#15171E] text-[#E11D48]">
@@ -63,7 +63,7 @@ export const PWAInstallButton: React.FC = () => {
               <div className="mt-4 space-y-2 text-sm text-[#C7C9D1]">
                 <p>1. Tap the Safari Share icon in your browser toolbar.</p>
                 <p>2. Scroll down and select Add to Home Screen.</p>
-                <p>3. Launch kaGO.PIaY directly with dark splash screen and offline synth stems.</p>
+                <p>3. Launch kaGO.PIaY directly from your home screen with offline playback ready.</p>
               </div>
             ) : (
               <div className="mt-4 space-y-2 text-sm text-[#C7C9D1]">

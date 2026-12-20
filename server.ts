@@ -46,6 +46,7 @@ import {
   DOWNLOAD_FORMAT_OPTIONS,
   estimateFormatSizeBytes,
   pickVerifiedAudioMirrorCandidate,
+  rankVerifiedAudioMirrorCandidates,
   sanitizeDownloadFilename,
   type AudioMirrorCandidate,
   type DownloadFormatId,
@@ -472,6 +473,7 @@ interface ServerDirectMedia {
   audioContentLength: number;
   muxed360Url?: string;
   muxed360Length: number;
+  userAgent: string;
   videoStreams: Partial<Record<'144p' | '240p' | '360p' | '480p' | '720p', { url: string; contentLength: number }>>;
   durationSeconds: number;
 }
@@ -567,16 +569,20 @@ async function resolveFallbackAudioMirror(
     // Fall through to SoundCloud
   }
 
-  // 2. Verified full-length match on SoundCloud (strictly excluding 30s SNIP previews & remixes)
+  // 2. Verified full-length match on SoundCloud (strictly excluding 30s SNIP previews, DRM/encrypted HLS, & remixes)
   try {
     const clientId = await getSoundCloudClientId();
     if (clientId) {
       const scSearchUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
         query
-      )}&client_id=${encodeURIComponent(clientId)}&limit=10`;
+      )}&client_id=${encodeURIComponent(clientId)}&limit=15`;
       const scRes = await fetch(scSearchUrl, {
-        signal: AbortSignal.timeout(5500),
-        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(6000),
+        headers: {
+          Accept: 'application/json',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
       });
       if (scRes.ok) {
         const scJson = (await scRes.json()) as {
@@ -586,56 +592,93 @@ async function resolveFallbackAudioMirror(
             full_duration?: number;
             policy?: string;
             streamable?: boolean;
+            track_authorization?: string;
             user?: { username?: string };
             media?: {
               transcodings?: Array<{
                 url?: string;
                 preset?: string;
+                snipped?: boolean;
                 format?: { protocol?: string; mime_type?: string };
               }>;
             };
           }>;
         };
 
-        const scCandidates: Array<AudioMirrorCandidate & { transcodingUrl: string }> = [];
+        type ScCandidate = AudioMirrorCandidate & {
+          transcodingUrls: string[];
+          trackAuth?: string;
+        };
+        const scCandidates: ScCandidate[] = [];
+
         for (const item of scJson.collection || []) {
           if (!item.title || item.streamable === false || item.policy === 'SNIP') continue;
           const durSec = Math.round((item.duration || 0) / 1000);
           if (durSec < 45) continue;
-          const transcodings = item.media?.transcodings || [];
-          const pickedTrans =
-            transcodings.find((t) => t.format?.protocol === 'progressive' && t.url) ||
-            transcodings.find(
-              (t) => t.format?.protocol === 'hls' && (t.format?.mime_type || '').includes('mpeg') && t.url
-            ) ||
-            transcodings.find((t) => t.format?.protocol === 'hls' && t.url);
-          if (!pickedTrans?.url) continue;
+          const transcodings = (item.media?.transcodings || []).filter(
+            (t) =>
+              Boolean(t.url) &&
+              !t.snipped &&
+              (t.format?.protocol === 'progressive' || t.format?.protocol === 'hls')
+          );
+          if (transcodings.length === 0) continue;
 
+          // Rank progressive MP3 > HLS MP3 > HLS MP4/AAC
+          const sortedTrans = [...transcodings].sort((a, b) => {
+            const rank = (t: (typeof transcodings)[number]) => {
+              const proto = t.format?.protocol || '';
+              const mime = t.format?.mime_type || '';
+              if (proto === 'progressive' && mime.includes('mpeg')) return 0;
+              if (proto === 'progressive') return 1;
+              if (proto === 'hls' && mime.includes('mpeg') && !mime.includes('mpegurl')) return 2;
+              if (proto === 'hls' && mime.includes('mp4')) return 3;
+              return 4;
+            };
+            return rank(a) - rank(b);
+          });
+
+          const transcodingUrls = sortedTrans.map((t) => t.url!).filter(Boolean);
           scCandidates.push({
             title: item.title,
             artist: item.user?.username || '',
             durationSec: durSec,
-            streamUrl: pickedTrans.url,
-            transcodingUrl: pickedTrans.url,
+            streamUrl: transcodingUrls[0],
+            transcodingUrls,
+            trackAuth: item.track_authorization,
             provider: 'soundcloud',
           });
         }
 
-        const matched = pickVerifiedAudioMirrorCandidate(
+        const rankedMatches = rankVerifiedAudioMirrorCandidates(
           scCandidates,
           cleanTitle || title,
           cleanArtist,
           expectedDurationSec
-        );
-        if (matched) {
-          const resolveRes = await fetch(
-            `${matched.streamUrl}?client_id=${encodeURIComponent(clientId)}`,
-            { signal: AbortSignal.timeout(4500), headers: { Accept: 'application/json' } }
-          );
-          if (resolveRes.ok) {
-            const resolvedJson = (await resolveRes.json()) as { url?: string };
-            if (resolvedJson.url && resolvedJson.url.startsWith('https://')) {
-              return { url: resolvedJson.url, provider: 'soundcloud' };
+        ) as ScCandidate[];
+
+        for (const candidate of rankedMatches.slice(0, 6)) {
+          for (const transUrl of candidate.transcodingUrls.slice(0, 3)) {
+            try {
+              const qs = new URLSearchParams({ client_id: clientId });
+              if (candidate.trackAuth) {
+                qs.set('track_authorization', candidate.trackAuth);
+              }
+              const sep = transUrl.includes('?') ? '&' : '?';
+              const resolveRes = await fetch(`${transUrl}${sep}${qs.toString()}`, {
+                signal: AbortSignal.timeout(4500),
+                headers: { Accept: 'application/json' },
+              });
+              if (!resolveRes.ok) continue;
+              const resolvedJson = (await resolveRes.json()) as { url?: string };
+              if (
+                resolvedJson.url &&
+                resolvedJson.url.startsWith('https://') &&
+                !resolvedJson.url.includes('encrypted')
+              ) {
+                return { url: resolvedJson.url, provider: 'soundcloud' };
+              }
+            } catch {
+              // Try next transcoding or candidate
             }
           }
         }
@@ -818,6 +861,7 @@ async function resolveYouTubeDirectMedia(youtubeId: string): Promise<YouTubeReso
           audioContentLength: Number(pickedAudio?.contentLength || 0) || 0,
           muxed360Url: muxed18?.url,
           muxed360Length: Number(muxed18?.contentLength || 0) || 0,
+          userAgent: profile.ua,
           videoStreams,
           durationSeconds: Number(data.videoDetails?.lengthSeconds || 0) || 0,
         },
@@ -1793,7 +1837,11 @@ async function startServer() {
     }
 
     const abortController = new AbortController();
-    req.on('close', () => abortController.abort());
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
 
     const downloadFilename = sanitizeDownloadFilename(title, artist, option.ext);
     const asciiFallbackName = downloadFilename.replace(/[^\x20-\x7e]+/g, '_');
@@ -1806,6 +1854,76 @@ async function startServer() {
       await fs.unlink(tmpOutFile).catch(() => {});
     };
 
+    const buildInputFlags = (url: string, isYouTube: boolean, userAgent?: string): string[] => {
+      const isHls = url.includes('.m3u8') || url.includes('media-streaming.soundcloud.cloud');
+      const ua = isYouTube ? userAgent || YT_VR_USER_AGENT : '';
+      const flags: string[] = [];
+      if (ua) {
+        flags.push('-user_agent', ua);
+      }
+      if (!isHls) {
+        flags.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '2');
+      }
+      return flags;
+    };
+
+    const buildMusicFfmpegArgs = (
+      inputUrl: string,
+      isYouTube: boolean,
+      userAgent: string | undefined,
+      canCopyM4a: boolean
+    ): string[] => {
+      const inputFlags = buildInputFlags(inputUrl, isYouTube, userAgent);
+      if (option.id === 'm4a-128') {
+        return [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          ...inputFlags,
+          '-i',
+          inputUrl,
+          '-vn',
+          ...(canCopyM4a ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k']),
+          '-metadata',
+          `title=${title}`,
+          '-metadata',
+          `artist=${artist}`,
+          '-metadata',
+          `album=${album}`,
+          '-movflags',
+          '+faststart',
+          tmpOutFile,
+        ];
+      }
+      const bitrateArg = `${option.estimatedBitrateKbps}k`;
+      return [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        ...inputFlags,
+        '-i',
+        inputUrl,
+        '-vn',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        bitrateArg,
+        '-ar',
+        '44100',
+        '-metadata',
+        `title=${title}`,
+        '-metadata',
+        `artist=${artist}`,
+        '-metadata',
+        `album=${album}`,
+        '-id3v2_version',
+        '3',
+        tmpOutFile,
+      ];
+    };
+
     try {
       let resolved: ServerDirectMedia | null = null;
       let ytBotBlocked = false;
@@ -1816,7 +1934,8 @@ async function startServer() {
       }
 
       let sourceAudioUrl = resolved?.audioUrl || validatedStreamUrl;
-      let usingYouTubeMedia = Boolean(resolved?.audioUrl || resolved?.muxed360Url);
+      let usingYouTubeMedia = Boolean(resolved?.audioUrl);
+      let usedMirrorAlready = false;
 
       // When YouTube blocks datacenter server IPs for music downloads, look up a verified full-length audio mirror
       if (!sourceAudioUrl && option.category === 'music') {
@@ -1824,6 +1943,7 @@ async function startServer() {
         if (mirror?.url) {
           sourceAudioUrl = mirror.url;
           usingYouTubeMedia = false;
+          usedMirrorAlready = true;
         }
       }
 
@@ -1831,83 +1951,54 @@ async function startServer() {
         if (option.category === 'video' && ytBotBlocked) {
           return res.status(502).json({
             error:
-              'YouTube blocked cloud server access for MP4 video. Choose a Music format (MP3/M4A) or use the Android app.',
+              'Video downloads are restricted from this server. Pick a Music format (MP3/M4A) or use the Android app.',
             code: 'YT_BOT_BLOCKED',
           });
         }
         if (ytBotBlocked) {
           return res.status(502).json({
             error:
-              'YouTube blocked cloud server download for this song and no full audio mirror matched. Use the Android app to download directly.',
+              'This song could not be fetched from the cloud server and no full-length audio mirror matched.',
             code: 'YT_BOT_BLOCKED',
           });
         }
         return res.status(502).json({ error: 'Media stream could not be resolved for download.' });
       }
 
-      const baseInputFlags = usingYouTubeMedia
-        ? ['-user_agent', YT_VR_USER_AGENT, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '2']
-        : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '2'];
-
-      let ffmpegArgs: string[] = [];
-
       if (option.category === 'music') {
-        if (option.id === 'm4a-128') {
-          const canCopyM4a = Boolean(youtubeId && resolved?.audioExt === 'm4a');
-          ffmpegArgs = [
-            '-y',
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            ...baseInputFlags,
-            '-i',
-            sourceAudioUrl,
-            '-vn',
-            ...(canCopyM4a ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k']),
-            '-metadata',
-            `title=${title}`,
-            '-metadata',
-            `artist=${artist}`,
-            '-metadata',
-            `album=${album}`,
-            '-movflags',
-            '+faststart',
-            tmpOutFile,
-          ];
-        } else {
-          const bitrateArg = `${option.estimatedBitrateKbps}k`;
-          ffmpegArgs = [
-            '-y',
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            ...baseInputFlags,
-            '-i',
-            sourceAudioUrl,
-            '-vn',
-            '-c:a',
-            'libmp3lame',
-            '-b:a',
-            bitrateArg,
-            '-ar',
-            '44100',
-            '-metadata',
-            `title=${title}`,
-            '-metadata',
-            `artist=${artist}`,
-            '-metadata',
-            `album=${album}`,
-            '-id3v2_version',
-            '3',
-            tmpOutFile,
-          ];
+        const canCopyM4a = Boolean(usingYouTubeMedia && resolved?.audioExt === 'm4a');
+        try {
+          await runFfmpegToFile(
+            buildMusicFfmpegArgs(sourceAudioUrl, usingYouTubeMedia, resolved?.userAgent, canCopyM4a),
+            abortController.signal
+          );
+        } catch (firstErr) {
+          if (abortController.signal.aborted) {
+            await cleanupTempFile();
+            return;
+          }
+          // If direct YouTube audio URL failed (e.g. 403/410), clear stale cache and retry with verified audio mirror
+          if (youtubeId) ytDirectCache.delete(youtubeId);
+          if (usingYouTubeMedia && !usedMirrorAlready) {
+            await cleanupTempFile();
+            const mirror = await resolveFallbackAudioMirror(title, artist, requestedDuration);
+            if (!mirror?.url) {
+              throw firstErr;
+            }
+            await runFfmpegToFile(
+              buildMusicFfmpegArgs(mirror.url, false, undefined, false),
+              abortController.signal
+            );
+          } else {
+            throw firstErr;
+          }
         }
       } else {
         // Video MP4 formats: 144p, 240p, 360p, 480p, 720p
         if (!youtubeId || !resolved) {
           return res.status(ytBotBlocked ? 502 : 400).json({
             error: ytBotBlocked
-              ? 'YouTube blocked cloud server access for MP4 video. Choose a Music format (MP3/M4A) or use the Android app.'
+              ? 'Video downloads are restricted from this server. Pick a Music format (MP3/M4A) or use the Android app.'
               : 'Video format unavailable for audio-only stream.',
             code: ytBotBlocked ? 'YT_BOT_BLOCKED' : 'VIDEO_UNAVAILABLE',
           });
@@ -1919,17 +2010,20 @@ async function startServer() {
           | '480p'
           | '720p';
         const adaptiveVideo = resolved.videoStreams[resKey];
+        let ffmpegArgs: string[];
 
         if (adaptiveVideo?.url && resolved.audioUrl) {
+          const vFlags = buildInputFlags(adaptiveVideo.url, true, resolved.userAgent);
+          const aFlags = buildInputFlags(resolved.audioUrl, true, resolved.userAgent);
           ffmpegArgs = [
             '-y',
             '-hide_banner',
             '-loglevel',
             'error',
-            ...baseInputFlags,
+            ...vFlags,
             '-i',
             adaptiveVideo.url,
-            ...baseInputFlags,
+            ...aFlags,
             '-i',
             resolved.audioUrl,
             '-map',
@@ -1940,6 +2034,7 @@ async function startServer() {
             'copy',
             '-c:a',
             resolved.audioExt === 'm4a' ? 'copy' : 'aac',
+            '-shortest',
             '-metadata',
             `title=${title}`,
             '-metadata',
@@ -1949,6 +2044,7 @@ async function startServer() {
             tmpOutFile,
           ];
         } else if (resolved.muxed360Url) {
+          const mFlags = buildInputFlags(resolved.muxed360Url, true, resolved.userAgent);
           const heightMap: Record<string, number> = {
             '144p': 144,
             '240p': 240,
@@ -1963,7 +2059,7 @@ async function startServer() {
               '-hide_banner',
               '-loglevel',
               'error',
-              ...baseInputFlags,
+              ...mFlags,
               '-i',
               resolved.muxed360Url,
               '-c',
@@ -1978,7 +2074,7 @@ async function startServer() {
               '-hide_banner',
               '-loglevel',
               'error',
-              ...baseInputFlags,
+              ...mFlags,
               '-i',
               resolved.muxed360Url,
               '-vf',
@@ -1997,9 +2093,10 @@ async function startServer() {
         } else {
           return res.status(502).json({ error: 'Requested video stream unavailable.' });
         }
+
+        await runFfmpegToFile(ffmpegArgs, abortController.signal);
       }
 
-      await runFfmpegToFile(ffmpegArgs, abortController.signal);
       if (abortController.signal.aborted) {
         await cleanupTempFile();
         return;
@@ -2032,9 +2129,11 @@ async function startServer() {
           res.end();
         }
       });
-      req.on('close', () => {
-        readStream.destroy();
-        void cleanupTempFile();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          readStream.destroy();
+          void cleanupTempFile();
+        }
       });
       readStream.pipe(res);
     } catch {
@@ -2096,9 +2195,11 @@ async function startServer() {
 
       const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeReadableStream);
       const abortUpstream = () => {
-        nodeStream.destroy();
+        if (!res.writableEnded) {
+          nodeStream.destroy();
+        }
       };
-      req.on('close', abortUpstream);
+      res.on('close', abortUpstream);
       nodeStream.on('error', () => {
         if (!res.headersSent) {
           res.status(502).end('Stream interrupted');

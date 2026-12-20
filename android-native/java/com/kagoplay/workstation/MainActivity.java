@@ -756,7 +756,13 @@ public class MainActivity extends BridgeActivity {
                 || "audius.org".equals(lower)
                 || lower.endsWith(".audius.org")
                 || "audiusrules.com".equals(lower)
-                || lower.endsWith(".audiusrules.com");
+                || lower.endsWith(".audiusrules.com")
+                || "sndcdn.com".equals(lower)
+                || lower.endsWith(".sndcdn.com")
+                || "soundcloud.cloud".equals(lower)
+                || lower.endsWith(".soundcloud.cloud")
+                || "soundcloud.com".equals(lower)
+                || lower.endsWith(".soundcloud.com");
         } catch (Exception ignored) {
             return false;
         }
@@ -814,9 +820,12 @@ public class MainActivity extends BridgeActivity {
             conn.setReadTimeout(25000);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestMethod("GET");
+            boolean isGoogleVideo = urlString.toLowerCase(Locale.US).contains("googlevideo.com");
             conn.setRequestProperty(
                 "User-Agent",
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                isGoogleVideo
+                    ? "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                    : "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             );
             int status = conn.getResponseCode();
             if (status < 200 || status >= 300) {
@@ -1384,10 +1393,15 @@ public class MainActivity extends BridgeActivity {
                         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                         conn.setRequestProperty("Accept", "application/json");
                         if (isPlayerCall) {
-                            conn.setRequestProperty(
-                                "User-Agent",
-                                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-                            );
+                            String ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+                            if (jsonBody.contains("\"IOS\"")) {
+                                ua = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
+                            } else if (jsonBody.contains("\"MWEB\"")) {
+                                ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+                            } else if (jsonBody.contains("\"ANDROID_CREATOR\"")) {
+                                ua = "com.google.android.apps.youtube.creator/24.44.100 (Linux; U; Android 14) gzip";
+                            }
+                            conn.setRequestProperty("User-Agent", ua);
                         } else {
                             conn.setRequestProperty("X-YouTube-Client-Name", "1");
                             conn.setRequestProperty("X-YouTube-Client-Version", "2.20250218.01.00");
