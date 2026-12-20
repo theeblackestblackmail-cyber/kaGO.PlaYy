@@ -159,6 +159,13 @@ export default function App() {
 
   const songPickerRef = useRef<HTMLInputElement | null>(null);
   const folderPickerRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const el = folderPickerRef.current;
+    if (!el) return;
+    el.setAttribute('webkitdirectory', '');
+    el.setAttribute('directory', '');
+  }, []);
   const nativePipStageRef = useRef<HTMLDivElement | null>(null);
   const requestedNotifPermRef = useRef(false);
   const radioSeedEpochRef = useRef(0);
@@ -1506,9 +1513,6 @@ export default function App() {
         ref={folderPickerRef}
         type="file"
         multiple
-        // @ts-expect-error webkitdirectory & directory enable folder picking across browsers
-        webkitdirectory=""
-        directory=""
         onChange={handlePickFolderInput}
         className="hidden"
       />

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, CheckCircle2, FileAudio, FolderSearch, Loader2, Music, Sparkles } from 'lucide-react';
 import type { Track } from '../types/audio';
 import { SAMPLE_FILENAMES, sanitizeFilename } from '../utils/filenameSanitizer';
@@ -38,6 +38,13 @@ export const FolderScannerView: React.FC<FolderScannerViewProps> = ({
   const [testInput, setTestInput] = useState<string>(SAMPLE_FILENAMES[0].value);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (!el) return;
+    el.setAttribute('webkitdirectory', '');
+    el.setAttribute('directory', '');
+  }, []);
 
   const sanitizedPreview = useMemo(() => sanitizeFilename(testInput), [testInput]);
 
@@ -258,9 +265,6 @@ export const FolderScannerView: React.FC<FolderScannerViewProps> = ({
           ref={folderInputRef}
           type="file"
           multiple
-          // @ts-expect-error webkitdirectory & directory are standard in Chromium/WebKit
-          webkitdirectory=""
-          directory=""
           onChange={handleFileInputChange}
           className="hidden"
         />
