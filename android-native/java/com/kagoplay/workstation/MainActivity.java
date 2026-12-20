@@ -60,11 +60,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class MainActivity extends BridgeActivity {
@@ -805,6 +807,224 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private static String resolveMediaUserAgent(String urlString) {
+        String lower = urlString != null ? urlString.toLowerCase(Locale.US) : "";
+        if (lower.contains("googlevideo.com")) {
+            if (lower.contains("c=ios&") || lower.endsWith("c=ios")) {
+                return "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+            }
+            if (lower.contains("c=android_creator&") || lower.endsWith("c=android_creator")) {
+                return "com.google.android.apps.youtube.creator/24.44.100 (Linux; U; Android 14) gzip";
+            }
+            if (lower.contains("c=android&") || lower.endsWith("c=android")) {
+                return "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+            }
+            if (lower.contains("c=mweb&") || lower.endsWith("c=mweb")) {
+                return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+            }
+            if (lower.contains("c=tvhtml5&") || lower.endsWith("c=tvhtml5")) {
+                return "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36";
+            }
+            return "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        }
+        return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+    }
+
+    private static boolean isHlsUrl(String urlString) {
+        if (urlString == null) return false;
+        String lower = urlString.toLowerCase(Locale.US);
+        return lower.contains(".m3u8")
+            || lower.contains("media-streaming.soundcloud.cloud")
+            || lower.contains("cf-hls-media.sndcdn.com");
+    }
+
+    private static HttpURLConnection openMediaConnection(String urlString, String userAgent) throws Exception {
+        String current = urlString;
+        for (int hops = 0; hops < 6; hops++) {
+            if (!isAllowedDownloadMediaUrl(current)) {
+                throw new Exception("Redirect target host not permitted.");
+            }
+            URL url = new URL(current);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(25000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", userAgent);
+            conn.setRequestProperty("Accept", "*/*");
+            int status = conn.getResponseCode();
+            if (status == HttpURLConnection.HTTP_MOVED_PERM
+                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                || status == HttpURLConnection.HTTP_SEE_OTHER
+                || status == 307
+                || status == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.trim().isEmpty()) {
+                    throw new Exception("HTTP " + status + " redirect without Location header");
+                }
+                current = new URL(url, loc.trim()).toString();
+                continue;
+            }
+            if (status < 200 || status >= 300) {
+                conn.disconnect();
+                throw new Exception("HTTP " + status + " downloading media");
+            }
+            return conn;
+        }
+        throw new Exception("Too many redirects downloading media");
+    }
+
+    private static String readStreamAsUtf8(InputStream in, int maxBytes) throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = in.read(chunk)) != -1) {
+            buffer.write(chunk, 0, read);
+            total += read;
+            if (total >= maxBytes) break;
+        }
+        return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private long downloadHlsPlaylistToFile(
+        String playlistUrl,
+        String playlistText,
+        File destFile,
+        String requestIdForProgress,
+        long progressOffset,
+        long knownCombinedTotal,
+        int depth
+    ) throws Exception {
+        if (depth > 2) {
+            throw new Exception("HLS playlist nesting too deep.");
+        }
+        String userAgent = resolveMediaUserAgent(playlistUrl);
+        URL baseUrl = new URL(playlistUrl);
+        String[] lines = playlistText.split("\\r?\\n");
+
+        // Handle master playlist by picking the highest-bandwidth variant URL
+        String bestVariantUrl = null;
+        long bestBandwidth = -1L;
+        for (int i = 0; i < lines.length; i++) {
+            String trimmed = lines[i].trim();
+            if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
+                long bw = 0L;
+                Matcher bwMatcher = Pattern.compile("BANDWIDTH=(\\d+)").matcher(trimmed);
+                if (bwMatcher.find()) {
+                    try {
+                        bw = Long.parseLong(bwMatcher.group(1));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                for (int j = i + 1; j < lines.length; j++) {
+                    String nextLine = lines[j].trim();
+                    if (!nextLine.isEmpty() && !nextLine.startsWith("#")) {
+                        if (bw >= bestBandwidth) {
+                            bestBandwidth = bw;
+                            bestVariantUrl = new URL(baseUrl, nextLine).toString();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (bestVariantUrl != null) {
+            HttpURLConnection variantConn = openMediaConnection(bestVariantUrl, userAgent);
+            String variantText;
+            try (InputStream in = variantConn.getInputStream()) {
+                variantText = readStreamAsUtf8(in, 2 * 1024 * 1024);
+            } finally {
+                variantConn.disconnect();
+            }
+            return downloadHlsPlaylistToFile(
+                bestVariantUrl,
+                variantText,
+                destFile,
+                requestIdForProgress,
+                progressOffset,
+                knownCombinedTotal,
+                depth + 1
+            );
+        }
+
+        List<String> segmentUrls = new ArrayList<>();
+        Pattern mapPattern = Pattern.compile("URI=\"([^\"]+)\"");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            if (line.startsWith("#EXT-X-KEY")) {
+                String upperKey = line.toUpperCase(Locale.US);
+                if (!upperKey.contains("METHOD=NONE")) {
+                    throw new Exception("Encrypted HLS stream is not supported on device.");
+                }
+                continue;
+            }
+            if (line.startsWith("#EXT-X-MAP:")) {
+                Matcher mapMatcher = mapPattern.matcher(line);
+                if (mapMatcher.find()) {
+                    String mapUri = new URL(baseUrl, mapMatcher.group(1)).toString();
+                    if (!isAllowedDownloadMediaUrl(mapUri)) {
+                        throw new Exception("HLS init segment host not permitted.");
+                    }
+                    segmentUrls.add(0, mapUri);
+                }
+                continue;
+            }
+            if (line.startsWith("#")) continue;
+            String segUrl = new URL(baseUrl, line).toString();
+            if (!isAllowedDownloadMediaUrl(segUrl)) {
+                throw new Exception("HLS segment host not permitted.");
+            }
+            segmentUrls.add(segUrl);
+        }
+
+        if (segmentUrls.isEmpty()) {
+            throw new Exception("HLS playlist contained no playable audio segments.");
+        }
+
+        long written = 0L;
+        long estimatedTotal = knownCombinedTotal > 0 ? knownCombinedTotal : 0L;
+        int totalSegments = segmentUrls.size();
+        try (FileOutputStream out = new FileOutputStream(destFile)) {
+            byte[] buf = new byte[32768];
+            for (int i = 0; i < totalSegments; i++) {
+                String segUrl = segmentUrls.get(i);
+                HttpURLConnection segConn = openMediaConnection(segUrl, userAgent);
+                try {
+                    String ct = segConn.getContentType();
+                    if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                        throw new Exception("Media segment returned HTML instead of audio.");
+                    }
+                    try (InputStream in = segConn.getInputStream()) {
+                        int read;
+                        while ((read = in.read(buf)) != -1) {
+                            out.write(buf, 0, read);
+                            written += read;
+                        }
+                    }
+                } finally {
+                    segConn.disconnect();
+                }
+                if (requestIdForProgress != null) {
+                    long projTotal = estimatedTotal > 0
+                        ? estimatedTotal
+                        : Math.max(written + 1024L, (written * totalSegments) / Math.max(1, i + 1));
+                    emitDownloadProgress(requestIdForProgress, progressOffset + written, projTotal);
+                }
+            }
+            out.flush();
+        }
+        if (written < 4096L) {
+            throw new Exception("Downloaded HLS audio file was too small.");
+        }
+        if (requestIdForProgress != null) {
+            emitDownloadProgress(requestIdForProgress, progressOffset + written, progressOffset + written);
+        }
+        return written;
+    }
+
     private long downloadUrlToFile(
         String urlString,
         File destFile,
@@ -812,25 +1032,45 @@ public class MainActivity extends BridgeActivity {
         long progressOffset,
         long knownCombinedTotal
     ) throws Exception {
-        HttpURLConnection conn = null;
+        String userAgent = resolveMediaUserAgent(urlString);
+        HttpURLConnection conn = openMediaConnection(urlString, userAgent);
         try {
-            URL url = new URL(urlString);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(12000);
-            conn.setReadTimeout(25000);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestMethod("GET");
-            boolean isGoogleVideo = urlString.toLowerCase(Locale.US).contains("googlevideo.com");
-            conn.setRequestProperty(
-                "User-Agent",
-                isGoogleVideo
-                    ? "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-                    : "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            );
-            int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) {
-                throw new Exception("HTTP " + status + " downloading media");
+            String effectiveUrl = conn.getURL() != null ? conn.getURL().toString() : urlString;
+            String contentType = conn.getContentType();
+            String lowerCt = contentType != null ? contentType.toLowerCase(Locale.US) : "";
+            if (lowerCt.contains("text/html")) {
+                throw new Exception("Upstream returned a web page instead of media.");
             }
+            if (lowerCt.contains("mpegurl") || isHlsUrl(effectiveUrl)) {
+                String playlistText;
+                try (InputStream in = conn.getInputStream()) {
+                    playlistText = readStreamAsUtf8(in, 2 * 1024 * 1024);
+                }
+                if (playlistText.trim().startsWith("#EXTM3U")) {
+                    conn.disconnect();
+                    conn = null;
+                    return downloadHlsPlaylistToFile(
+                        effectiveUrl,
+                        playlistText,
+                        destFile,
+                        requestIdForProgress,
+                        progressOffset,
+                        knownCombinedTotal,
+                        0
+                    );
+                }
+                // Not actually a playlist; write the fetched bytes out directly if valid media
+                byte[] raw = playlistText.getBytes(StandardCharsets.UTF_8);
+                if (raw.length < 4096 || lowerCt.contains("text/")) {
+                    throw new Exception("Upstream did not return a valid media file or playlist.");
+                }
+                try (FileOutputStream out = new FileOutputStream(destFile)) {
+                    out.write(raw);
+                    out.flush();
+                }
+                return raw.length;
+            }
+
             long contentLength = -1L;
             String contentLengthHeader = conn.getHeaderField("Content-Length");
             if (contentLengthHeader != null) {
@@ -862,6 +1102,9 @@ public class MainActivity extends BridgeActivity {
                     }
                 }
                 out.flush();
+            }
+            if (written < 4096L) {
+                throw new Exception("Downloaded media file was empty or incomplete.");
             }
             if (requestIdForProgress != null) {
                 emitDownloadProgress(requestIdForProgress, progressOffset + written, effectiveTotal);
@@ -1378,36 +1621,68 @@ public class MainActivity extends BridgeActivity {
                     conn.setRequestMethod(method);
                     conn.setRequestProperty(
                         "User-Agent",
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                     );
                     conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
-                    conn.setRequestProperty(
-                        "Cookie",
-                        "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjQwODE0LjA3X3AwGgJlbiACGgYIgJnPsgY; PREF=hl=en&gl=US&f6=8"
-                    );
+                    boolean isYouTubeUrl = urlString.contains("youtube.com") || urlString.contains("youtubei.googleapis.com");
+                    boolean isPlayerCall = "POST".equals(method) && jsonBody != null && urlString.contains("/youtubei/v1/player");
+                    if (isYouTubeUrl && !isPlayerCall) {
+                        conn.setRequestProperty(
+                            "Cookie",
+                            "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjQwODE0LjA3X3AwGgJlbiACGgYIgJnPsgY; PREF=hl=en&gl=US&f6=8"
+                        );
+                    }
 
                     if ("POST".equals(method) && jsonBody != null) {
                         byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
-                        boolean isPlayerCall = urlString.contains("/youtubei/v1/player");
                         conn.setDoOutput(true);
                         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                         conn.setRequestProperty("Accept", "application/json");
                         if (isPlayerCall) {
-                            String ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+                            String ua = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+                            String clientNameHeader = "28";
+                            String clientVersionHeader = "1.61.48";
+                            boolean sendWebHeaders = false;
                             if (jsonBody.contains("\"IOS\"")) {
-                                ua = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
-                            } else if (jsonBody.contains("\"MWEB\"")) {
-                                ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+                                ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+                                clientNameHeader = "5";
+                                clientVersionHeader = "20.10.4";
                             } else if (jsonBody.contains("\"ANDROID_CREATOR\"")) {
                                 ua = "com.google.android.apps.youtube.creator/24.44.100 (Linux; U; Android 14) gzip";
+                                clientNameHeader = "14";
+                                clientVersionHeader = "24.44.100";
+                            } else if (jsonBody.contains("\"ANDROID\"") && !jsonBody.contains("\"ANDROID_VR\"")) {
+                                ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+                                clientNameHeader = "3";
+                                clientVersionHeader = "20.10.38";
+                            } else if (jsonBody.contains("\"MWEB\"")) {
+                                ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+                                clientNameHeader = "2";
+                                clientVersionHeader = "2.20250218.01.00";
+                                sendWebHeaders = true;
+                            } else if (jsonBody.contains("\"TVHTML5\"")) {
+                                ua = "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36";
+                                clientNameHeader = "7";
+                                clientVersionHeader = "7.20250218.10.00";
+                                sendWebHeaders = true;
+                            } else if (jsonBody.contains("\"1.60.19\"")) {
+                                ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+                                clientNameHeader = "28";
+                                clientVersionHeader = "1.60.19";
                             }
                             conn.setRequestProperty("User-Agent", ua);
-                        } else {
+                            conn.setRequestProperty("X-YouTube-Client-Name", clientNameHeader);
+                            conn.setRequestProperty("X-YouTube-Client-Version", clientVersionHeader);
+                            if (sendWebHeaders) {
+                                conn.setRequestProperty("Origin", "https://www.youtube.com");
+                                conn.setRequestProperty("Referer", "https://www.youtube.com/");
+                            }
+                        } else if (isYouTubeUrl) {
                             conn.setRequestProperty("X-YouTube-Client-Name", "1");
                             conn.setRequestProperty("X-YouTube-Client-Version", "2.20250218.01.00");
+                            conn.setRequestProperty("Origin", "https://www.youtube.com");
+                            conn.setRequestProperty("Referer", "https://www.youtube.com/");
                         }
-                        conn.setRequestProperty("Origin", "https://www.youtube.com");
-                        conn.setRequestProperty("Referer", "https://www.youtube.com/");
                         conn.setFixedLengthStreamingMode(bodyBytes.length);
                         try (java.io.OutputStream out = conn.getOutputStream()) {
                             out.write(bodyBytes);

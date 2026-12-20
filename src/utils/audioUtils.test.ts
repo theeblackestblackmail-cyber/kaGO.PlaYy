@@ -3454,4 +3454,113 @@ test('download pipeline enforces Node 22 res.close handling, SoundCloud CDN allo
   assert.ok(mobileNavSrc.includes('liquid-glass-dock'));
 });
 
+test('standalone APK download pipeline skips dead /api HTML, parses SoundCloud HLS safely, and uses clean Innertube/HLS Java logic', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { parseSoundCloudMirrorCandidates } = await import('./streamDownloads.ts');
+
+  const parsed = parseSoundCloudMirrorCandidates([
+    {
+      title: 'Official Encrypted Only',
+      duration: 178000,
+      policy: 'MONETIZE',
+      user: { username: 'Tems' },
+      media: {
+        transcodings: [
+          {
+            url: 'https://api-v2.soundcloud.com/media/1/enc',
+            format: { protocol: 'cbc-encrypted-hls', mime_type: 'audio/mp4' },
+          },
+          {
+            url: 'https://api-v2.soundcloud.com/media/1/enc2',
+            format: { protocol: 'ctr-encrypted-hls', mime_type: 'audio/mpegurl' },
+          },
+        ],
+      },
+    },
+    {
+      title: 'Snipped Preview',
+      duration: 30000,
+      policy: 'SNIP',
+      user: { username: 'Artist' },
+      media: {
+        transcodings: [
+          {
+            url: 'https://api-v2.soundcloud.com/media/2/prog',
+            format: { protocol: 'progressive', mime_type: 'audio/mpeg' },
+          },
+        ],
+      },
+    },
+    {
+      title: 'Playable HLS + Prog',
+      duration: 175000,
+      policy: 'MONETIZE',
+      user: { username: 'Drake' },
+      media: {
+        transcodings: [
+          {
+            url: 'https://api-v2.soundcloud.com/media/3/hls-mp3',
+            format: { protocol: 'hls', mime_type: 'audio/mpegurl' },
+          },
+          {
+            url: 'https://api-v2.soundcloud.com/media/3/hls-mp4',
+            format: { protocol: 'hls', mime_type: 'audio/mp4; codecs="mp4a.40.2"' },
+          },
+          {
+            url: 'https://api-v2.soundcloud.com/media/3/prog-mp3',
+            format: { protocol: 'progressive', mime_type: 'audio/mpeg' },
+          },
+        ],
+      },
+    },
+    {
+      title: 'Playable HLS MP4 Only',
+      duration: 192000,
+      policy: 'MONETIZE',
+      user: { username: 'Uploader' },
+      media: {
+        transcodings: [
+          {
+            url: 'https://api-v2.soundcloud.com/media/4/hls-url',
+            format: { protocol: 'hls', mime_type: 'audio/mpegurl' },
+          },
+          {
+            url: 'https://api-v2.soundcloud.com/media/4/hls-mp4',
+            format: { protocol: 'hls', mime_type: 'audio/mp4; codecs="mp4a.40.2"' },
+          },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].transcodings[0].protocol, 'progressive');
+  assert.equal(parsed[0].transcodings[1].mimeType.includes('mp4'), true);
+  assert.equal(parsed[1].transcodings[0].protocol, 'hls');
+  assert.equal(parsed[1].transcodings[0].mimeType.includes('mp4'), true);
+
+  const sdSrc = readFileSync('src/utils/streamDownloads.ts', 'utf8');
+  assert.ok(sdSrc.includes('probeServerApiAvailable()'));
+  assert.ok(sdSrc.includes('resolveNativeSoundCloudMirror(track)'));
+  assert.ok(sdSrc.includes("clientVersion: '20.10.4'"));
+  assert.ok(sdSrc.includes("clientVersion: '20.10.38'"));
+  assert.ok(sdSrc.includes("clientVersion: '1.61.48'"));
+  assert.ok(!sdSrc.includes("clientVersion: '19.29.1'"));
+
+  const javaSrc = readFileSync('android-native/java/com/kagoplay/workstation/MainActivity.java', 'utf8');
+  assert.ok(javaSrc.includes('downloadHlsPlaylistToFile('));
+  assert.ok(javaSrc.includes('#EXT-X-MAP:'));
+  assert.ok(javaSrc.includes('#EXT-X-KEY'));
+  assert.ok(javaSrc.includes('openMediaConnection('));
+  assert.ok(javaSrc.includes('resolveMediaUserAgent('));
+  assert.ok(javaSrc.includes('if (isYouTubeUrl && !isPlayerCall)'));
+  assert.ok(javaSrc.includes('if (sendWebHeaders)'));
+  assert.ok(!javaSrc.includes('19.29.1'));
+
+  // Ensure no duplicate Pattern import
+  const patternImports = javaSrc.match(/^import java\.util\.regex\.Pattern;$/gm) || [];
+  assert.equal(patternImports.length, 1);
+});
+
+
 

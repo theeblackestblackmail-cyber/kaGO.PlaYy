@@ -1,10 +1,12 @@
 import type { Track } from '../types/audio';
 import {
   downloadToCacheNative,
+  hasNativeHttpBridge,
+  hasNativeHttpPostBridge,
   hasNativeMediaDownloadBridge,
   hasNativePublicDownloadBridge,
+  nativeFetchText,
   nativePostJson,
-  hasNativeHttpPostBridge,
   readCachedDownloadBytes,
   saveNativeMediaToPublicDownloads,
 } from './nativeMediaBridge';
@@ -473,15 +475,50 @@ export async function resolveTrackDirectMediaNative(
   const nativeClients = [
     {
       clientName: 'ANDROID_VR',
+      clientVersion: '1.61.48',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      androidSdkVersion: 32,
+      osName: 'Android',
+      osVersion: '12L',
+      hl: 'en',
+      gl: 'US',
+    },
+    {
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'en',
+      gl: 'US',
+    },
+    {
+      clientName: 'ANDROID',
+      clientVersion: '20.10.38',
+      androidSdkVersion: 34,
+      osName: 'Android',
+      osVersion: '14',
+      hl: 'en',
+      gl: 'US',
+    },
+    {
+      clientName: 'ANDROID_VR',
       clientVersion: '1.60.19',
       androidSdkVersion: 32,
       hl: 'en',
       gl: 'US',
     },
     {
-      clientName: 'IOS',
-      clientVersion: '19.29.1',
-      deviceModel: 'iPhone16,2',
+      clientName: 'MWEB',
+      clientVersion: '2.20250218.01.00',
+      hl: 'en',
+      gl: 'US',
+    },
+    {
+      clientName: 'TVHTML5',
+      clientVersion: '7.20250218.10.00',
       hl: 'en',
       gl: 'US',
     },
@@ -489,12 +526,6 @@ export async function resolveTrackDirectMediaNative(
       clientName: 'ANDROID_CREATOR',
       clientVersion: '24.44.100',
       androidSdkVersion: 34,
-      hl: 'en',
-      gl: 'US',
-    },
-    {
-      clientName: 'MWEB',
-      clientVersion: '2.20250218.01.00',
       hl: 'en',
       gl: 'US',
     },
@@ -522,6 +553,212 @@ export async function resolveTrackDirectMediaNative(
   }
 
   return null;
+}
+
+export interface SoundCloudRawCollectionItem {
+  title?: string;
+  duration?: number;
+  policy?: string;
+  streamable?: boolean;
+  track_authorization?: string;
+  user?: { username?: string };
+  media?: {
+    transcodings?: Array<{
+      url?: string;
+      preset?: string;
+      snipped?: boolean;
+      format?: { protocol?: string; mime_type?: string };
+    }>;
+  };
+}
+
+export interface ParsedSoundCloudCandidate extends AudioMirrorCandidate {
+  transcodings: Array<{ url: string; protocol: string; mimeType: string }>;
+  trackAuth?: string;
+}
+
+export function parseSoundCloudMirrorCandidates(
+  collection: SoundCloudRawCollectionItem[] | undefined | null
+): ParsedSoundCloudCandidate[] {
+  if (!Array.isArray(collection)) return [];
+  const results: ParsedSoundCloudCandidate[] = [];
+
+  for (const item of collection) {
+    if (!item?.title || item.streamable === false || item.policy === 'SNIP') continue;
+    const durSec = Math.round((item.duration || 0) / 1000);
+    if (durSec < 45) continue;
+
+    const validTrans = (item.media?.transcodings || []).filter((t) => {
+      if (!t?.url || t.snipped) return false;
+      const proto = (t.format?.protocol || '').toLowerCase();
+      if (proto.includes('encrypted')) return false;
+      return proto === 'progressive' || proto === 'hls';
+    });
+    if (validTrans.length === 0) continue;
+
+    // Prefer progressive MP3 > progressive other > HLS AAC/MP4 (pure byte concat) > HLS MP3
+    const sorted = [...validTrans].sort((a, b) => {
+      const rank = (t: (typeof validTrans)[number]) => {
+        const proto = (t.format?.protocol || '').toLowerCase();
+        const mime = (t.format?.mime_type || '').toLowerCase();
+        if (proto === 'progressive' && mime.includes('mpeg')) return 0;
+        if (proto === 'progressive') return 1;
+        if (proto === 'hls' && mime.includes('mp4')) return 2;
+        if (proto === 'hls' && mime.includes('mpeg') && !mime.includes('mpegurl')) return 3;
+        return 4;
+      };
+      return rank(a) - rank(b);
+    });
+
+    const transcodings = sorted
+      .filter((t): t is typeof t & { url: string } => Boolean(t.url))
+      .map((t) => ({
+        url: t.url,
+        protocol: (t.format?.protocol || '').toLowerCase(),
+        mimeType: (t.format?.mime_type || '').toLowerCase(),
+      }));
+
+    if (transcodings.length === 0) continue;
+
+    results.push({
+      title: item.title,
+      artist: item.user?.username || '',
+      durationSec: durSec,
+      streamUrl: transcodings[0].url,
+      transcodings,
+      trackAuth: item.track_authorization,
+      provider: 'soundcloud',
+    });
+  }
+
+  return results;
+}
+
+let cachedScClientId: { id: string; expiresAt: number } | null = null;
+
+async function getNativeSoundCloudClientId(): Promise<string | null> {
+  if (cachedScClientId && cachedScClientId.expiresAt > Date.now()) {
+    return cachedScClientId.id;
+  }
+  if (!hasNativeHttpBridge()) return null;
+
+  try {
+    const discover = await nativeFetchText('https://soundcloud.com/discover', 8500);
+    if (!discover?.ok || !discover.text) return null;
+    const matches = discover.text.match(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g) || [];
+    const scriptUrls = Array.from(new Set(matches)).slice(-8).reverse();
+    for (const scriptUrl of scriptUrls) {
+      const jsRes = await nativeFetchText(scriptUrl, 8500);
+      if (!jsRes?.ok || !jsRes.text) continue;
+      const clientMatch = jsRes.text.match(/client_id\s*[:=]\s*["']([a-zA-Z0-9]{32})["']/);
+      if (clientMatch?.[1]) {
+        cachedScClientId = {
+          id: clientMatch[1],
+          expiresAt: Date.now() + 30 * 60 * 1000,
+        };
+        return clientMatch[1];
+      }
+    }
+  } catch {
+    // Ignore SoundCloud client ID lookup errors
+  }
+  return null;
+}
+
+async function resolveNativeSoundCloudMirror(
+  track: Track
+): Promise<{ audioUrl: string; audioExt: 'm4a' | 'mp3'; isHls: boolean } | null> {
+  if (!hasNativeHttpBridge()) return null;
+  const cleanTitle = (track.title || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleanArtist = (track.artist || '').replace(/\s*-\s*Topic$/i, '').trim();
+  const baseQuery = [cleanArtist, cleanTitle].filter(Boolean).join(' ').trim() || track.title || '';
+  if (!baseQuery) return null;
+
+  const clientId = await getNativeSoundCloudClientId();
+  if (!clientId) return null;
+
+  const searchQueries = [baseQuery];
+  if (cleanTitle && cleanArtist && cleanTitle.toLowerCase() !== baseQuery.toLowerCase()) {
+    searchQueries.push(`${cleanTitle} ${cleanArtist} audio`);
+  }
+
+  for (const query of searchQueries) {
+    try {
+      const searchUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
+        query
+      )}&client_id=${encodeURIComponent(clientId)}&limit=20`;
+      const scRes = await nativeFetchText(searchUrl, 8500);
+      if (!scRes?.ok || !scRes.text) continue;
+      const scJson = JSON.parse(scRes.text) as { collection?: SoundCloudRawCollectionItem[] };
+      const parsedCandidates = parseSoundCloudMirrorCandidates(scJson.collection);
+      const ranked = rankVerifiedAudioMirrorCandidates(
+        parsedCandidates,
+        cleanTitle || track.title,
+        cleanArtist,
+        track.duration
+      ) as ParsedSoundCloudCandidate[];
+
+      for (const candidate of ranked.slice(0, 6)) {
+        for (const trans of candidate.transcodings.slice(0, 3)) {
+          try {
+            const qs = new URLSearchParams({ client_id: clientId });
+            if (candidate.trackAuth) qs.set('track_authorization', candidate.trackAuth);
+            const sep = trans.url.includes('?') ? '&' : '?';
+            const resolveRes = await nativeFetchText(`${trans.url}${sep}${qs.toString()}`, 7000);
+            if (!resolveRes?.ok || !resolveRes.text) continue;
+            const resolvedJson = JSON.parse(resolveRes.text) as { url?: string };
+            const finalUrl = resolvedJson.url || '';
+            if (
+              finalUrl.startsWith('https://') &&
+              !finalUrl.toLowerCase().includes('encrypted')
+            ) {
+              const isMp4 = trans.mimeType.includes('mp4') || finalUrl.includes('aac_');
+              return {
+                audioUrl: finalUrl,
+                audioExt: isMp4 ? 'm4a' : 'mp3',
+                isHls: trans.protocol === 'hls' || finalUrl.includes('.m3u8'),
+              };
+            }
+          } catch {
+            // Try next transcoding
+          }
+        }
+      }
+    } catch {
+      // Try next query
+    }
+  }
+
+  return null;
+}
+
+let cachedServerProbe: { available: boolean; expiresAt: number } | null = null;
+
+async function probeServerApiAvailable(): Promise<boolean> {
+  if (typeof window === 'undefined') return true;
+  const isCapacitorHost =
+    (hasNativeMediaDownloadBridge() || hasNativePublicDownloadBridge()) &&
+    (window.location.protocol === 'capacitor:' || window.location.hostname === 'localhost');
+  if (!isCapacitorHost) {
+    return true;
+  }
+  if (cachedServerProbe && cachedServerProbe.expiresAt > Date.now()) {
+    return cachedServerProbe.available;
+  }
+  try {
+    const probe = await fetch('/api/health', {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1800),
+    });
+    const ok = Boolean(
+      probe.ok && (probe.headers.get('content-type') || '').includes('application/json')
+    );
+    cachedServerProbe = { available: ok, expiresAt: Date.now() + 25_000 };
+    return ok;
+  } catch {
+    cachedServerProbe = { available: false, expiresAt: Date.now() + 25_000 };
+    return false;
+  }
 }
 
 export async function fetchStreamFormatSizes(
@@ -697,20 +934,32 @@ async function resolveBrowserAudiusMirrorUrl(track: Track): Promise<string | nul
   try {
     const query = [track.artist, track.title].filter(Boolean).join(' ').trim();
     if (!query) return null;
-    const res = await fetch(
-      `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&limit=8`,
-      { signal: AbortSignal.timeout(5500), headers: { Accept: 'application/json' } }
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
+    const searchUrl = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&limit=8`;
+    let data: {
       data?: Array<{
         id?: string;
         title?: string;
         duration?: number;
         user?: { name?: string };
       }>;
-    };
-    const candidates: AudioMirrorCandidate[] = (data.data || [])
+    } | null = null;
+
+    if (hasNativeHttpBridge()) {
+      const nativeRes = await nativeFetchText(searchUrl, 6500);
+      if (nativeRes?.ok && nativeRes.text) {
+        data = JSON.parse(nativeRes.text);
+      }
+    }
+    if (!data) {
+      const res = await fetch(searchUrl, {
+        signal: AbortSignal.timeout(5500),
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return null;
+      data = await res.json();
+    }
+
+    const candidates: AudioMirrorCandidate[] = (data?.data || [])
       .filter((item) => Boolean(item.id && item.title && item.duration))
       .map((item) => ({
         title: item.title || '',
@@ -747,46 +996,78 @@ export async function downloadTrackToAppStorage(
   let formatLabel = track.youtubeId ? 'M4A 128K' : 'MP3 Stream';
   let lastError: string | null = null;
 
-  // 1. Try server endpoint (Web/PWA & tethered APK)
-  try {
-    const serverUrl = buildServerDownloadUrl(track, track.youtubeId ? 'm4a-128' : 'mp3-160');
-    const candidateBlob = await fetchBlobWithProgress(serverUrl, 'audio/mp4', onProgress);
-    if (candidateBlob.size >= 4096 && !candidateBlob.type.toLowerCase().includes('text/html')) {
-      downloadedBlob = candidateBlob;
-    }
-  } catch (err) {
-    lastError = err instanceof Error ? err.message : null;
-  }
+  const serverAvailable = await probeServerApiAvailable();
 
-  // 2. Native Android standalone fallback (fetches googlevideo / Audius URL into native cache + reads chunks into IndexedDB)
-  if (!downloadedBlob && hasNativeMediaDownloadBridge()) {
-    const resolved = await resolveTrackDirectMediaNative(track);
-    if (resolved?.audioUrl) {
-      const nativeCached = await downloadToCacheNative(
-        resolved.audioUrl,
-        (loadedBytes, totalBytes) => {
-          const percent =
-            totalBytes > 0
-              ? Math.min(96, Math.round((loadedBytes / totalBytes) * 100))
-              : 45;
-          onProgress?.({ percent, loadedBytes, totalBytes });
-        }
-      );
-      if (nativeCached.ok && nativeCached.totalBytes > 4096) {
-        const bytes = readCachedDownloadBytes(nativeCached.requestId, nativeCached.totalBytes);
-        if (bytes && bytes.byteLength > 4096) {
-          const mime = resolved.audioExt === 'webm' ? 'audio/webm' : resolved.audioExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
-          downloadedBlob = new Blob([bytes as unknown as BlobPart], { type: mime });
-          formatLabel = resolved.audioExt === 'webm' ? 'OPUS Audio' : resolved.audioExt === 'mp3' ? 'MP3 Audio' : 'M4A 128K';
-          onProgress?.({ percent: 100, loadedBytes: downloadedBlob.size, totalBytes: downloadedBlob.size });
-        }
-      } else if (nativeCached.error && !lastError) {
-        lastError = nativeCached.error;
+  // 1. Try server endpoint (Web/PWA & tethered APK only)
+  if (serverAvailable) {
+    try {
+      const serverUrl = buildServerDownloadUrl(track, track.youtubeId ? 'm4a-128' : 'mp3-160');
+      const candidateBlob = await fetchBlobWithProgress(serverUrl, 'audio/mp4', onProgress);
+      if (candidateBlob.size >= 4096 && !candidateBlob.type.toLowerCase().includes('text/html')) {
+        downloadedBlob = candidateBlob;
+      }
+    } catch (err) {
+      if (!(err instanceof HtmlResponseFallbackError)) {
+        lastError = err instanceof Error ? err.message : null;
       }
     }
   }
 
-  // 3. Direct Audius CORS / proxy fallback
+  const tryNativeCacheDownload = async (
+    url: string,
+    ext: 'm4a' | 'webm' | 'mp3',
+    label: string
+  ): Promise<boolean> => {
+    const nativeCached = await downloadToCacheNative(url, (loadedBytes, totalBytes) => {
+      const percent =
+        totalBytes > 0 ? Math.min(96, Math.round((loadedBytes / totalBytes) * 100)) : 45;
+      onProgress?.({ percent, loadedBytes, totalBytes });
+    });
+    if (nativeCached.ok && nativeCached.totalBytes > 4096) {
+      const bytes = readCachedDownloadBytes(nativeCached.requestId, nativeCached.totalBytes);
+      if (bytes && bytes.byteLength > 4096) {
+        const mime = ext === 'webm' ? 'audio/webm' : ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+        downloadedBlob = new Blob([bytes as unknown as BlobPart], { type: mime });
+        formatLabel = label;
+        onProgress?.({ percent: 100, loadedBytes: downloadedBlob.size, totalBytes: downloadedBlob.size });
+        return true;
+      }
+    } else if (nativeCached.error && !lastError) {
+      lastError = nativeCached.error;
+    }
+    return false;
+  };
+
+  // 2. Native Android standalone fallback chain: YouTube Innertube -> SoundCloud (progressive/HLS) -> Audius
+  if (!downloadedBlob && hasNativeMediaDownloadBridge()) {
+    onProgress?.({ percent: 8, loadedBytes: 0 });
+    const resolved = await resolveTrackDirectMediaNative(track);
+    if (resolved?.audioUrl) {
+      const ext = resolved.audioExt === 'webm' ? 'webm' : resolved.audioExt === 'mp3' ? 'mp3' : 'm4a';
+      const label = ext === 'webm' ? 'OPUS Audio' : ext === 'mp3' ? 'MP3 Audio' : 'M4A 128K';
+      await tryNativeCacheDownload(resolved.audioUrl, ext, label);
+    }
+
+    if (!downloadedBlob) {
+      const scMirror = await resolveNativeSoundCloudMirror(track);
+      if (scMirror?.audioUrl) {
+        await tryNativeCacheDownload(
+          scMirror.audioUrl,
+          scMirror.audioExt,
+          scMirror.audioExt === 'm4a' ? 'M4A 160K' : 'MP3 Audio'
+        );
+      }
+    }
+
+    if (!downloadedBlob) {
+      const audiusUrl = await resolveBrowserAudiusMirrorUrl(track);
+      if (audiusUrl) {
+        await tryNativeCacheDownload(audiusUrl, 'mp3', 'MP3 Audio');
+      }
+    }
+  }
+
+  // 3. Direct Audius CORS / proxy fallback (Web/PWA)
   if (!downloadedBlob) {
     const directAudioUrl =
       (track.streamUrl && track.streamUrl.startsWith('http') ? track.streamUrl : null) ||
@@ -799,7 +1080,7 @@ export async function downloadTrackToAppStorage(
           formatLabel = directBlob.type.includes('mp4') ? 'M4A 128K' : 'MP3 Audio';
         }
       } catch (directErr) {
-        if (track.streamUrl && track.streamUrl.startsWith('http')) {
+        if (serverAvailable && track.streamUrl && track.streamUrl.startsWith('http')) {
           try {
             const fallbackBlob = await fetchBlobWithProgress(
               `/api/stream/proxy?url=${encodeURIComponent(track.streamUrl)}`,
@@ -826,7 +1107,10 @@ export async function downloadTrackToAppStorage(
   }
 
   if (!downloadedBlob || downloadedBlob.size < 4096) {
-    throw new Error(lastError || 'Could not fetch audio bytes for offline storage.');
+    throw new Error(
+      lastError ||
+        'Could not download this song on device right now. Try another version from search.'
+    );
   }
 
   const savedTrack: Track = {
@@ -870,26 +1154,11 @@ export async function downloadTrackToLocalDevice(
   const option = DOWNLOAD_FORMAT_MAP[formatId] || DOWNLOAD_FORMAT_MAP[DEFAULT_LOCAL_DOWNLOAD_FORMAT];
   const targetFilename = sanitizeDownloadFilename(track.title, track.artist, option.ext);
 
-  let serverReachable = true;
+  const serverReachable = await probeServerApiAvailable();
   let serverError: Error | null = null;
-  try {
-    const serverDownloadUrl = buildServerDownloadUrl(track, option.id);
-    if (
-      hasNativePublicDownloadBridge() &&
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'capacitor:' || window.location.hostname === 'localhost')
-    ) {
-      // Probe health quickly so standalone static APK skips 404 HTML bodies
-      const probe = await fetch('/api/health', {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(1800),
-      }).catch(() => null);
-      serverReachable = Boolean(
-        probe?.ok && (probe.headers.get('content-type') || '').includes('application/json')
-      );
-    }
-
-    if (serverReachable) {
+  if (serverReachable) {
+    try {
+      const serverDownloadUrl = buildServerDownloadUrl(track, option.id);
       const blob = await fetchBlobWithProgress(serverDownloadUrl, option.mimeType, onProgress);
       if (blob.size >= 4096 && !blob.type.toLowerCase().includes('text/html')) {
         triggerBrowserFileDownload(blob, targetFilename);
@@ -900,108 +1169,132 @@ export async function downloadTrackToLocalDevice(
         };
       }
       serverError = new Error('Download returned an invalid or empty media response.');
+    } catch (err) {
+      serverError = err instanceof Error ? err : new Error('Failed to download file.');
     }
-  } catch (err) {
-    serverError = err instanceof Error ? err : new Error('Failed to download file.');
   }
 
   // Standalone Android APK fallback: write directly to MediaStore.Downloads/kaGO.PIaY
   if (hasNativePublicDownloadBridge()) {
+    onProgress?.({ percent: 8, loadedBytes: 0 });
+    let lastNativeErr: string | null = null;
+
+    const tryNativeSaveMusic = async (
+      audioUrl: string,
+      ext: 'm4a' | 'mp3',
+      actualFormatLabel: string
+    ): Promise<{ filename: string; sizeBytes: number; actualFormatLabel: string } | null> => {
+      const nativeFilename = sanitizeDownloadFilename(track.title, track.artist, ext);
+      const nativeMime = ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+      const nativeResult = await saveNativeMediaToPublicDownloads({
+        primaryUrl: audioUrl,
+        fileName: nativeFilename,
+        mimeType: nativeMime,
+        onProgress: (loadedBytes, totalBytes) => {
+          const percent =
+            totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
+          onProgress?.({ percent, loadedBytes, totalBytes });
+        },
+      });
+      if (nativeResult.ok && nativeResult.totalBytes > 4096) {
+        onProgress?.({
+          percent: 100,
+          loadedBytes: nativeResult.totalBytes,
+          totalBytes: nativeResult.totalBytes,
+        });
+        return {
+          filename: nativeFilename,
+          sizeBytes: nativeResult.totalBytes,
+          actualFormatLabel,
+        };
+      }
+      if (nativeResult.error) lastNativeErr = nativeResult.error;
+      return null;
+    };
+
     const resolved = await resolveTrackDirectMediaNative(track);
-    if (!resolved) {
-      const audiusUrl =
-        option.category === 'music' ? await resolveBrowserAudiusMirrorUrl(track) : null;
-      if (audiusUrl) {
-        const nativeFilename = sanitizeDownloadFilename(track.title, track.artist, 'mp3');
+
+    if (option.category === 'video' && option.resolutionLabel) {
+      if (resolved) {
+        const resKey = option.resolutionLabel as '144p' | '240p' | '360p' | '480p' | '720p';
+        const adaptiveVideo = resolved.videoStreams[resKey];
+        const primaryUrl =
+          adaptiveVideo?.url ||
+          (resKey === '360p' ? resolved.muxed360Url : undefined) ||
+          resolved.muxed360Url;
+        const secondaryAudio = adaptiveVideo?.url ? resolved.audioUrl : undefined;
+
+        if (!primaryUrl) {
+          throw new Error(`Video stream ${option.resolutionLabel} unavailable for this item.`);
+        }
+
         const nativeResult = await saveNativeMediaToPublicDownloads({
-          primaryUrl: audiusUrl,
-          fileName: nativeFilename,
-          mimeType: 'audio/mpeg',
+          primaryUrl,
+          secondaryAudioUrl: secondaryAudio,
+          fileName: targetFilename,
+          mimeType: 'video/mp4',
           onProgress: (loadedBytes, totalBytes) => {
             const percent =
               totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
             onProgress?.({ percent, loadedBytes, totalBytes });
           },
         });
-        if (nativeResult.ok) {
-          onProgress?.({
-            percent: 100,
-            loadedBytes: nativeResult.totalBytes,
-            totalBytes: nativeResult.totalBytes,
-          });
-          return {
-            filename: nativeFilename,
-            sizeBytes: nativeResult.totalBytes,
-            actualFormatLabel: 'Classic MP3',
-          };
+
+        if (!nativeResult.ok) {
+          throw new Error(nativeResult.error || 'Android video download failed.');
         }
+
+        onProgress?.({
+          percent: 100,
+          loadedBytes: nativeResult.totalBytes,
+          totalBytes: nativeResult.totalBytes,
+        });
+        return {
+          filename: targetFilename,
+          sizeBytes: nativeResult.totalBytes,
+          actualFormatLabel: option.title,
+        };
       }
       throw new Error(
-        serverError?.message || 'Could not resolve direct media stream on device.'
+        serverError && !(serverError instanceof HtmlResponseFallbackError)
+          ? serverError.message
+          : 'Could not resolve this video on device. Try a Music format (M4A/MP3) instead.'
       );
     }
 
-    if (option.category === 'video' && option.resolutionLabel) {
-      const resKey = option.resolutionLabel as '144p' | '240p' | '360p' | '480p' | '720p';
-      const adaptiveVideo = resolved.videoStreams[resKey];
-      const primaryUrl =
-        adaptiveVideo?.url ||
-        (resKey === '360p' ? resolved.muxed360Url : undefined) ||
-        resolved.muxed360Url;
-      const secondaryAudio = adaptiveVideo?.url ? resolved.audioUrl : undefined;
-
-      if (!primaryUrl) {
-        throw new Error(`Video stream ${option.resolutionLabel} unavailable for this item.`);
-      }
-
-      const nativeResult = await saveNativeMediaToPublicDownloads({
-        primaryUrl,
-        secondaryAudioUrl: secondaryAudio,
-        fileName: targetFilename,
-        mimeType: 'video/mp4',
-        onProgress: (loadedBytes, totalBytes) => {
-          const percent = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
-          onProgress?.({ percent, loadedBytes, totalBytes });
-        },
-      });
-
-      if (!nativeResult.ok) {
-        throw new Error(nativeResult.error || 'Android download failed.');
-      }
-
-      onProgress?.({ percent: 100, loadedBytes: nativeResult.totalBytes, totalBytes: nativeResult.totalBytes });
-      return {
-        filename: targetFilename,
-        sizeBytes: nativeResult.totalBytes,
-        actualFormatLabel: option.title,
-      };
+    // Music: 1) YouTube direct audio -> 2) SoundCloud progressive/HLS -> 3) Audius MP3
+    if (resolved?.audioUrl) {
+      const nativeExt = resolved.audioExt === 'mp3' ? 'mp3' : 'm4a';
+      const saved = await tryNativeSaveMusic(
+        resolved.audioUrl,
+        nativeExt,
+        nativeExt === 'mp3' ? 'Classic MP3' : 'Fast M4A (128K)'
+      );
+      if (saved) return saved;
     }
 
-    // Audio in standalone offline APK without Node LAME encoder: save M4A AAC directly (playable on every Android device)
-    if (!resolved.audioUrl) {
-      throw new Error('Audio stream unavailable on this video.');
+    const scMirror = await resolveNativeSoundCloudMirror(track);
+    if (scMirror?.audioUrl) {
+      const saved = await tryNativeSaveMusic(
+        scMirror.audioUrl,
+        scMirror.audioExt,
+        scMirror.audioExt === 'm4a' ? 'Fast M4A (160K)' : 'Classic MP3'
+      );
+      if (saved) return saved;
     }
-    const nativeExt = resolved.audioExt === 'mp3' ? 'mp3' : 'm4a';
-    const nativeFilename = sanitizeDownloadFilename(track.title, track.artist, nativeExt);
-    const nativeMime = nativeExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
-    const nativeResult = await saveNativeMediaToPublicDownloads({
-      primaryUrl: resolved.audioUrl,
-      fileName: nativeFilename,
-      mimeType: nativeMime,
-      onProgress: (loadedBytes, totalBytes) => {
-        const percent = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
-        onProgress?.({ percent, loadedBytes, totalBytes });
-      },
-    });
-    if (!nativeResult.ok) {
-      throw new Error(nativeResult.error || 'Android download failed.');
+
+    const audiusUrl = await resolveBrowserAudiusMirrorUrl(track);
+    if (audiusUrl) {
+      const saved = await tryNativeSaveMusic(audiusUrl, 'mp3', 'Classic MP3');
+      if (saved) return saved;
     }
-    onProgress?.({ percent: 100, loadedBytes: nativeResult.totalBytes, totalBytes: nativeResult.totalBytes });
-    return {
-      filename: nativeFilename,
-      sizeBytes: nativeResult.totalBytes,
-      actualFormatLabel: nativeExt === 'mp3' ? 'Classic MP3' : 'Fast M4A (128K)',
-    };
+
+    throw new Error(
+      lastNativeErr ||
+        (serverError && !(serverError instanceof HtmlResponseFallbackError)
+          ? serverError.message
+          : 'Could not download this song on device right now. Try another version from search.')
+    );
   }
 
   // Web browser direct CORS audio fallback when static hosting or offline SW returned HTML
