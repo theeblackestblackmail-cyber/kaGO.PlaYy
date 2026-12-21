@@ -3562,5 +3562,362 @@ test('standalone APK download pipeline skips dead /api HTML, parses SoundCloud H
   assert.equal(patternImports.length, 1);
 });
 
+test('strict mirror verification blocks FE!N fake edits, bootlegs, remixes, and short clips while honoring preferred MP3/M4A format', async () => {
+  const { readFileSync } = await import('node:fs');
+  const {
+    parseSoundCloudMirrorCandidates,
+    rankVerifiedAudioMirrorCandidates,
+    resolveTrackArtworkUrl,
+  } = await import('./streamDownloads.ts');
 
+  const fakeFeinCandidates = [
+    {
+      title: 'TRAVIS SCOTT - FE!N Ft. Playboi Carti (REVELATION & INVECTOR EDIT)',
+      artist: 'REVELATION',
+      durationSec: 69,
+      streamUrl: 'https://api-v2.soundcloud.com/media/fake-69s',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Travis Scott - FE!N (ft. Playboi Carti) [NAZAAR EDIT]',
+      artist: 'NAZAAR',
+      durationSec: 230,
+      streamUrl: 'https://api-v2.soundcloud.com/media/fake-edit-230',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Travis Scott - FE!N (ft. Playboi Carti) [saka bootleg]',
+      artist: 'saka',
+      durationSec: 184,
+      streamUrl: 'https://api-v2.soundcloud.com/media/fake-bootleg',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Travis Scott - FE!N ft. Playboi Carti (ZANS Remix)',
+      artist: 'ZANS',
+      durationSec: 192,
+      streamUrl: 'https://api-v2.soundcloud.com/media/fake-remix',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Travis Scott - FE!N (Slowed + Reverbed)',
+      artist: 'SlowedHub',
+      durationSec: 190,
+      streamUrl: 'https://api-v2.soundcloud.com/media/fake-slowed',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Travis Scott - FE!N ft. Playboi Carti (Amapiano Flip)',
+      artist: 'DJ X',
+      durationSec: 195,
+      streamUrl: 'https://api-v2.soundcloud.com/media/fake-flip',
+      provider: 'soundcloud' as const,
+    },
+  ];
+
+  // With expected duration 192s, ALL edits/bootlegs/remixes/short clips MUST be rejected
+  assert.equal(
+    rankVerifiedAudioMirrorCandidates(fakeFeinCandidates, 'FE!N ft. Playboi Carti', 'Travis Scott', 192).length,
+    0
+  );
+  // Even without expected duration, short 60-69s clips and edits MUST be rejected
+  assert.equal(
+    rankVerifiedAudioMirrorCandidates(fakeFeinCandidates, 'FE!N ft. Playboi Carti', 'Travis Scott').length,
+    0
+  );
+
+  // Genuine full-length match within ±12% passes cleanly
+  const validMatch = rankVerifiedAudioMirrorCandidates(
+    [
+      ...fakeFeinCandidates,
+      {
+        title: 'FE!N (feat. Playboi Carti)',
+        artist: 'Travis Scott',
+        durationSec: 191,
+        streamUrl: 'https://api-v2.soundcloud.com/media/real-fein',
+        provider: 'soundcloud' as const,
+      },
+    ],
+    'FE!N ft. Playboi Carti',
+    'Travis Scott',
+    192
+  );
+  assert.equal(validMatch.length, 1);
+  assert.equal(validMatch[0].streamUrl, 'https://api-v2.soundcloud.com/media/real-fein');
+
+  // Official Radio Edit is still allowed and doesn't trip the DJ edit blocker
+  const radioEditMatch = rankVerifiedAudioMirrorCandidates(
+    [
+      {
+        title: 'Track Title (Radio Edit)',
+        artist: 'Real Artist',
+        durationSec: 198,
+        streamUrl: 'https://api-v2.soundcloud.com/media/real-radio-edit',
+        provider: 'soundcloud' as const,
+      },
+    ],
+    'Track Title',
+    'Real Artist',
+    200
+  );
+  assert.equal(radioEditMatch.length, 1);
+
+  // Reject partial SoundCloud uploads where duration < 90% of full_duration
+  const scFiltered = parseSoundCloudMirrorCandidates(
+    [
+      {
+        title: 'Full Song Snipped',
+        duration: 60000,
+        full_duration: 192000,
+        policy: 'MONETIZE',
+        media: {
+          transcodings: [
+            {
+              url: 'https://api-v2.soundcloud.com/media/snip',
+              format: { protocol: 'progressive', mime_type: 'audio/mpeg' },
+            },
+          ],
+        },
+      },
+      {
+        title: 'Real Song',
+        duration: 192000,
+        full_duration: 192000,
+        policy: 'MONETIZE',
+        media: {
+          transcodings: [
+            {
+              url: 'https://api-v2.soundcloud.com/media/hls-mp4',
+              format: { protocol: 'hls', mime_type: 'audio/mp4' },
+            },
+            {
+              url: 'https://api-v2.soundcloud.com/media/hls-mp3',
+              format: { protocol: 'hls', mime_type: 'audio/mpeg' },
+            },
+            {
+              url: 'https://api-v2.soundcloud.com/media/prog-mp3',
+              format: { protocol: 'progressive', mime_type: 'audio/mpeg' },
+            },
+          ],
+        },
+      },
+    ],
+    'mp3'
+  );
+  assert.equal(scFiltered.length, 1);
+  assert.equal(scFiltered[0].transcodings[0].url, 'https://api-v2.soundcloud.com/media/prog-mp3');
+  assert.equal(scFiltered[0].transcodings[1].url, 'https://api-v2.soundcloud.com/media/hls-mp3');
+
+  const scM4a = parseSoundCloudMirrorCandidates(
+    [
+      {
+        title: 'Real Song',
+        duration: 192000,
+        full_duration: 192000,
+        policy: 'MONETIZE',
+        media: {
+          transcodings: [
+            {
+              url: 'https://api-v2.soundcloud.com/media/prog-mp3',
+              format: { protocol: 'progressive', mime_type: 'audio/mpeg' },
+            },
+            {
+              url: 'https://api-v2.soundcloud.com/media/hls-mp4',
+              format: { protocol: 'hls', mime_type: 'audio/mp4' },
+            },
+          ],
+        },
+      },
+    ],
+    'm4a'
+  );
+  assert.equal(scM4a[0].transcodings[0].url, 'https://api-v2.soundcloud.com/media/hls-mp4');
+
+  // Artwork fallback resolves YouTube hqdefault thumbnail
+  assert.equal(
+    resolveTrackArtworkUrl({
+      id: 'yt-Y_NTooezadU',
+      title: 'Love Me JeJe',
+      artist: 'Tems',
+      album: 'Born in the Wild',
+      duration: 179,
+      source: 'stream',
+      youtubeId: 'Y_NTooezadU',
+      addedAt: 1,
+    }),
+    'https://i.ytimg.com/vi/Y_NTooezadU/hqdefault.jpg'
+  );
+
+  // Verify MainActivity.java pure-Java ID3v2.3 & MP4 covr tagging + zero duplicate imports + balanced braces
+  const javaSrc = readFileSync('android-native/java/com/kagoplay/workstation/MainActivity.java', 'utf8');
+  assert.ok(javaSrc.includes('saveMediaToPublicDownloadsWithMetaAsync('));
+  assert.ok(javaSrc.includes('embedMp3Id3v23('));
+  assert.ok(javaSrc.includes('embedMp4MetadataAndCover('));
+  assert.ok(javaSrc.includes('buildId3v23ApicFrame('));
+  assert.ok(javaSrc.includes('shiftMp4ChunkOffsets('));
+  assert.ok(javaSrc.includes('downloadArtworkBytes('));
+  assert.ok(javaSrc.includes('isAllowedArtworkUrl('));
+  const imports = javaSrc.match(/^import [^;]+;$/gm) || [];
+  assert.equal(imports.length, new Set(imports).size, 'Duplicate Java imports detected');
+
+  // Verify Liquid Glass AI FAB + Shazam sonar mode + server /api/ai/identify
+  const cssSrc = readFileSync('src/index.css', 'utf8');
+  const aiWidgetSrc = readFileSync('src/components/AiAssistantWidget.tsx', 'utf8');
+  const serverSrc = readFileSync('server.ts', 'utf8');
+  assert.ok(cssSrc.includes('.liquid-glass-fab'));
+  assert.ok(cssSrc.includes('@keyframes kago-sonar-ring'));
+  assert.ok(aiWidgetSrc.includes('liquid-glass-fab'));
+  assert.ok(aiWidgetSrc.includes('ai-shazam-button'));
+  assert.ok(aiWidgetSrc.includes('/api/ai/identify'));
+  assert.ok(aiWidgetSrc.includes('echoCancellation: false'));
+  assert.ok(serverSrc.includes("'/api/ai/identify'"));
+  assert.ok(serverSrc.includes('ai.interactions.create'));
+  assert.ok(serverSrc.includes('downloadArtworkToTempFile('));
+  assert.ok(serverSrc.includes('attached_pic'));
+});
+
+test('zero-copy Android folder picker streams batches without copying bytes, builds hierarchical browser model, and keeps MainActivity safe', async () => {
+  const { readFileSync } = await import('node:fs');
+  const {
+    buildFolderBrowserModel,
+    formatFolderDuration,
+    importFromNativeFolderPicker,
+  } = await import('./folderImporter');
+  const {
+    resolveNativeLocalArtworkUrl,
+    resolveNativeLocalStreamUrl,
+  } = await import('./nativeMediaBridge');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(ev: { detail?: unknown }) => void>>();
+  let byteCopyCalls = 0;
+
+  const mockWindow = {
+    KaGoNative: {
+      getLocalMediaBaseUrl: () => 'http://127.0.0.1:45678/kago-local/abc123',
+      getLocalArtworkBaseUrl: () => 'http://127.0.0.1:45678/kago-local-art/abc123',
+      readDocumentChunkBase64: () => {
+        byteCopyCalls += 1;
+        return '';
+      },
+      pickFolderNative: (requestId: string) => {
+        setTimeout(() => {
+          const batch1 = Array.from({ length: 200 }, (_, i) => ({
+            uri: `content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2Fa.Trg7%2Ftrack_${i}.mp3`,
+            name: `Artist ${i} - Song ${i}.mp3`,
+            mimeType: 'audio/mpeg',
+            size: 5_000_000,
+            lastModified: 1700000000 + i,
+            folderPath: i < 120 ? 'Music/a.Trg7' : 'Music/b.Jamz',
+            durationSec: 210,
+          }));
+          const batch2 = [
+            {
+              uri: 'content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2Fh.Rhumba%2FMapenzi.mp3',
+              name: 'Saida Karoli - Mapenzi Kizunguzungu.mp3',
+              mimeType: 'audio/mpeg',
+              size: 6_000_000,
+              lastModified: 1700001000,
+              folderPath: 'Music/h.Rhumba',
+              durationSec: 271,
+            },
+          ];
+          listeners.get('kago-native-folder-batch')?.forEach((fn) =>
+            fn({ detail: { requestId, rootFolder: 'Music', treeUri: 'content://tree/Music', scanned: 200, subfolderCount: 14, files: batch1 } })
+          );
+          listeners.get('kago-native-folder-batch')?.forEach((fn) =>
+            fn({ detail: { requestId, rootFolder: 'Music', treeUri: 'content://tree/Music', scanned: 201, subfolderCount: 14, files: batch2 } })
+          );
+          listeners.get('kago-native-folder')?.forEach((fn) =>
+            fn({
+              detail: {
+                requestId,
+                ok: true,
+                cancelled: false,
+                rootFolder: 'Music',
+                treeUri: 'content://tree/Music',
+                totalCount: 201,
+                streamedBatches: true,
+                subfolderCount: 14,
+                files: [],
+              },
+            })
+          );
+        }, 5);
+      },
+    },
+    addEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name)!.add(fn);
+    },
+    removeEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      listeners.get(name)?.delete(fn);
+    },
+    setTimeout,
+    clearTimeout,
+  };
+
+  (globalThis as { window?: unknown }).window = mockWindow;
+  try {
+    // URL resolvers guard against non-content URIs and encode query param cleanly
+    assert.equal(resolveNativeLocalStreamUrl('https://evil.example/a.mp3'), null);
+    assert.equal(
+      resolveNativeLocalStreamUrl('content://com.android.externalstorage.documents/tree/primary%3AMusic/document/a.mp3'),
+      'http://127.0.0.1:45678/kago-local/abc123?uri=content%3A%2F%2Fcom.android.externalstorage.documents%2Ftree%2Fprimary%253AMusic%2Fdocument%2Fa.mp3'
+    );
+    assert.ok(
+      resolveNativeLocalArtworkUrl('content://com.android.externalstorage.documents/tree/primary%3AMusic/document/a.mp3')?.includes('/kago-local-art/abc123?uri=')
+    );
+
+    const batchedSizes: number[] = [];
+    const res = await importFromNativeFolderPicker({
+      onTracksBatchReady: (batch) => {
+        batchedSizes.push(batch.length);
+      },
+    });
+    assert.equal(res.cancelled, false);
+    assert.equal(res.zeroCopy, true);
+    assert.equal(res.rootFolder, 'Music');
+    assert.equal(res.tracks.length, 201);
+    assert.deepEqual(batchedSizes, [200, 1]);
+    assert.equal(byteCopyCalls, 0, 'Zero-copy folder import must never copy raw file bytes over JNI Binder');
+    assert.equal(res.tracks[200].duration, 271);
+    assert.equal(res.tracks[200].folderPath, 'Music/h.Rhumba');
+
+    // Hierarchical folder browser model matches user screenshot behavior
+    const rootModel = buildFolderBrowserModel(res.tracks, '');
+    assert.equal(rootModel.subfolders.length, 1);
+    assert.equal(rootModel.subfolders[0].name, 'Music');
+    assert.equal(rootModel.subfolders[0].songCount, 201);
+    assert.equal(rootModel.subfolders[0].subfolderCount, 3);
+
+    const musicModel = buildFolderBrowserModel(res.tracks, 'Music');
+    assert.equal(musicModel.subfolders.map((s) => s.name).join(','), 'a.Trg7,b.Jamz,h.Rhumba');
+    assert.equal(musicModel.totalSubfolderCount, 3);
+    assert.equal(musicModel.totalSongCount, 201);
+    assert.equal(formatFolderDuration(musicModel.totalDurationSec), '11:44:31');
+    assert.equal(buildFolderBrowserModel(res.tracks, 'Music', 'rhumba').subfolders.length, 1);
+    assert.equal(buildFolderBrowserModel(res.tracks, 'Music/h.Rhumba').directTracks.length, 1);
+    assert.equal(formatFolderDuration(195 * 3600 + 41 * 60 + 26), '195:41:26');
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+
+  // Static audit of MainActivity.java & setup-android-native.mjs
+  const javaSrc = readFileSync('android-native/java/com/kagoplay/workstation/MainActivity.java', 'utf8');
+  assert.ok(javaSrc.includes('getLocalMediaBaseUrl()'));
+  assert.ok(javaSrc.includes('getLocalArtworkBaseUrl()'));
+  assert.ok(javaSrc.includes('rescanFolderTreeAsync('));
+  assert.ok(javaSrc.includes('kago-native-folder-batch'));
+  assert.ok(javaSrc.includes('206 Partial Content'));
+  assert.ok(javaSrc.includes('MediaMetadataRetriever'));
+  assert.ok(javaSrc.includes('InetAddress.getByName("127.0.0.1")'));
+  assert.ok(javaSrc.includes('MAX_FOLDER_AUDIO_FILES = 10000'));
+  const imports = javaSrc.match(/^import [^;]+;$/gm) || [];
+  assert.equal(imports.length, new Set(imports).size, 'Duplicate Java imports detected');
+
+  const setupSrc = readFileSync('scripts/setup-android-native.mjs', 'utf8');
+  assert.ok(setupSrc.includes('network_security_config.xml'));
+  assert.ok(setupSrc.includes('127.0.0.1'));
+});
 

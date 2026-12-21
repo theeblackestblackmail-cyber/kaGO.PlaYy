@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArrowLeft,
   Check,
   CheckCircle2,
   CheckSquare,
+  ChevronRight,
+  Clock,
   Disc3,
   Download,
   Folder,
@@ -20,6 +23,7 @@ import {
   Play,
   Plus,
   Radio,
+  Search,
   Smartphone,
   Trash2,
   User,
@@ -27,6 +31,7 @@ import {
 } from 'lucide-react';
 import type { AudioEngineSnapshot, LibrarySubTab, Playlist, Track } from '../types/audio';
 import { triggerHaptic } from '../utils/haptics';
+import { buildFolderBrowserModel, formatFolderDuration } from '../utils/folderImporter';
 import { formatDuration } from '../utils/lrcParser';
 import { formatByteSize, isStreamDownloadableTrack } from '../utils/streamDownloads';
 
@@ -73,6 +78,7 @@ interface LibraryViewProps {
     collectionType?: string;
   }) => void;
   onRemoveAppDownloads?: (trackIds: string[]) => void;
+  onRemoveFolder?: (folderPathPrefix: string) => void;
 }
 
 const SUB_TABS: Array<{ id: LibrarySubTab; label: string }> = [
@@ -115,6 +121,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onRequestDownloadTrackFormats,
   onRequestDownloadCollection,
   onRemoveAppDownloads,
+  onRemoveFolder,
 }) => {
   const [subTab, setSubTab] = useState<LibrarySubTab>('all');
   const [showNewPlaylistModal, setShowNewPlaylistModal] = useState(false);
@@ -127,6 +134,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [ytImportError, setYtImportError] = useState('');
   const [isImportingYt, setIsImportingYt] = useState(false);
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+  const [folderSearchQuery, setFolderSearchQuery] = useState('');
+  const [folderVisibleLimit, setFolderVisibleLimit] = useState(120);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [assigningTrackId, setAssigningTrackId] = useState<string | null>(null);
   const [openMenuTrackId, setOpenMenuTrackId] = useState<string | null>(null);
@@ -142,6 +151,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     if (!libraryFocusRequest) return;
     setSubTab(libraryFocusRequest.subTab);
     setSelectedGroup(libraryFocusRequest.groupName ?? null);
+    setFolderSearchQuery('');
+    setFolderVisibleLimit(120);
     setSelectedPlaylistId(null);
     setOpenMenuTrackId(null);
     setIsSelectMode(false);
@@ -201,14 +212,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     [downloadedTracks]
   );
 
-  const folderGroups = useMemo(() => {
-    const map = new Map<string, Track[]>();
-    for (const t of tracks) {
-      const key = t.folderPath || 'Imported Files';
-      map.set(key, [...(map.get(key) || []), t]);
-    }
-    return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b));
-  }, [tracks]);
+  const folderBrowser = useMemo(
+    () => buildFolderBrowserModel(tracks, selectedGroup || '', folderSearchQuery),
+    [tracks, selectedGroup, folderSearchQuery]
+  );
 
   const albumGroups = useMemo(() => {
     const map = new Map<string, Track[]>();
@@ -1225,15 +1232,262 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         )}
 
-        {(subTab === 'folders' || subTab === 'albums' || subTab === 'artists') && (
+        {subTab === 'folders' && (
+          <div className="space-y-4">
+            {/* Hierarchical Folder Header & Breadcrumb (inspired by native Android folder browsers) */}
+            <div className="rounded-2xl border border-[#1F2129] bg-[#0B0C10] p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {folderBrowser.currentPath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        const parent =
+                          folderBrowser.breadcrumbs.length > 1
+                            ? folderBrowser.breadcrumbs[folderBrowser.breadcrumbs.length - 2].path
+                            : '';
+                        setSelectedGroup(parent || null);
+                        setFolderSearchQuery('');
+                        setFolderVisibleLimit(120);
+                        exitSelectMode();
+                      }}
+                      aria-label="Go up one folder"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#262936] bg-[#14161D] text-[#F4F3F0] hover:border-[#E11D48] transition-colors cursor-pointer"
+                    >
+                      <ArrowLeft className="h-4 w-4" />
+                    </button>
+                  )}
+                  <div className="min-w-0">
+                    <h2 className="truncate font-display text-xl font-bold text-[#F4F3F0]">
+                      {folderBrowser.currentName}
+                    </h2>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-[#8E929B]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light');
+                          setSelectedGroup(null);
+                          setFolderSearchQuery('');
+                          setFolderVisibleLimit(120);
+                          exitSelectMode();
+                        }}
+                        className="hover:text-[#F4F3F0] transition-colors cursor-pointer"
+                      >
+                        Internal Storage
+                      </button>
+                      {folderBrowser.breadcrumbs.map((crumb) => (
+                        <React.Fragment key={crumb.path}>
+                          <ChevronRight className="h-3 w-3 shrink-0 opacity-60" />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light');
+                              setSelectedGroup(crumb.path);
+                              setFolderSearchQuery('');
+                              setFolderVisibleLimit(120);
+                              exitSelectMode();
+                            }}
+                            className="hover:text-[#F4F3F0] transition-colors cursor-pointer truncate max-w-[180px]"
+                          >
+                            {crumb.label}
+                          </button>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {folderBrowser.allSubtreeTracks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('selection');
+                        const target =
+                          folderBrowser.directTracks.length > 0
+                            ? folderBrowser.directTracks
+                            : folderBrowser.allSubtreeTracks;
+                        if (onPlayCollection) {
+                          onPlayCollection(target, 0);
+                        } else if (target[0]) {
+                          onPlayTrack(target[0]);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#E11D48] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] cursor-pointer whitespace-nowrap"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      <span>Play All</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light');
+                      onPickFolder();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#282B36] bg-[#14161D] px-3.5 py-2 text-xs font-semibold text-[#F4F3F0] hover:border-[#E11D48] cursor-pointer whitespace-nowrap"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-[#E11D48]" />
+                    <span>Pick Folder</span>
+                  </button>
+                  {folderBrowser.currentPath && onRemoveFolder && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        onRemoveFolder(folderBrowser.currentPath);
+                        setSelectedGroup(null);
+                      }}
+                      title="Remove folder from app library (keeps phone files safe)"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#282B36] bg-[#14161D] px-3 py-2 text-xs font-medium text-[#A1A1AA] hover:border-[#E11D48]/60 hover:text-[#FDA4AF] cursor-pointer whitespace-nowrap"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">Remove</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Stats summary line matching native folder browser */}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#9CA3AF] font-mono-tabular border-t border-[#1A1C24] pt-2.5">
+                <span>
+                  {folderBrowser.totalSubfolderCount}{' '}
+                  {folderBrowser.totalSubfolderCount === 1 ? 'subfolder' : 'subfolders'},{' '}
+                  {folderBrowser.totalSongCount}{' '}
+                  {folderBrowser.totalSongCount === 1 ? 'song' : 'songs'}
+                </span>
+                {folderBrowser.totalDurationSec > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[#C7C9D1]">
+                    <Clock className="h-3 w-3 opacity-75" />
+                    {formatFolderDuration(folderBrowser.totalDurationSec)}
+                  </span>
+                )}
+              </div>
+
+              {/* Inline search bar */}
+              {folderBrowser.allSubtreeTracks.length > 0 && (
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#71717A]" />
+                  <input
+                    type="text"
+                    value={folderSearchQuery}
+                    onChange={(e) => {
+                      setFolderSearchQuery(e.target.value);
+                      setFolderVisibleLimit(120);
+                    }}
+                    placeholder="Search in this list..."
+                    className="w-full rounded-xl border border-[#1E2028] bg-[#07080B] py-2.5 pl-10 pr-9 text-sm text-[#F4F3F0] placeholder:text-[#71717A] focus:border-[#E11D48] focus:outline-none"
+                  />
+                  {folderSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setFolderSearchQuery('')}
+                      aria-label="Clear folder search"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-[#71717A] hover:text-white cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Empty State */}
+            {folderBrowser.subfolders.length === 0 && folderBrowser.directTracks.length === 0 && (
+              <div className="rounded-2xl border border-[#1F2129] bg-[#0D0E12] px-6 py-12 text-center space-y-3">
+                <Folder className="mx-auto h-10 w-10 text-[#52525B]" />
+                <p className="text-sm font-medium text-[#D1D5DB]">
+                  {folderSearchQuery
+                    ? `No folders or songs match "${folderSearchQuery}".`
+                    : 'No folders imported yet. Pick your phone Music folder to browse subfolders cleanly.'}
+                </p>
+                {!folderSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light');
+                      onPickFolder();
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#BE123C] cursor-pointer"
+                  >
+                    <FolderOpen className="h-4 w-4" />
+                    <span>Pick Music Folder</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Subfolders List (clean vertical list matching screenshot) */}
+            {folderBrowser.subfolders.length > 0 && (
+              <div className="divide-y divide-[#181A22] overflow-hidden rounded-2xl border border-[#1F2129] bg-[#0A0B0F]">
+                {folderBrowser.subfolders.map((sub) => {
+                  const subDuration = formatFolderDuration(sub.totalDurationSec);
+                  return (
+                    <button
+                      key={sub.fullPath}
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setSelectedGroup(sub.fullPath);
+                        setFolderSearchQuery('');
+                        setFolderVisibleLimit(120);
+                        exitSelectMode();
+                      }}
+                      className="kago-press-subtle flex w-full items-center gap-3.5 px-4 py-3.5 text-left hover:bg-[#13151C] transition-colors cursor-pointer"
+                    >
+                      <Folder className="h-6 w-6 shrink-0 text-[#E5E7EB]" strokeWidth={1.75} />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-display text-[15px] font-medium text-[#F4F3F0]">
+                          {sub.name}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[#8E929B] font-mono-tabular">
+                          <span>
+                            {sub.songCount} {sub.songCount === 1 ? 'song' : 'songs'}
+                          </span>
+                          {sub.subfolderCount > 0 && (
+                            <span>
+                              · {sub.subfolderCount}{' '}
+                              {sub.subfolderCount === 1 ? 'subfolder' : 'subfolders'}
+                            </span>
+                          )}
+                          {subDuration && <span>· {subDuration}</span>}
+                        </div>
+                      </div>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-[#52525B]" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Songs directly inside this folder */}
+            {folderBrowser.directTracks.length > 0 && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#8E929B]">
+                    Songs ({folderBrowser.directTracks.length})
+                  </span>
+                </div>
+                {renderTrackRows(folderBrowser.directTracks.slice(0, folderVisibleLimit))}
+                {folderBrowser.directTracks.length > folderVisibleLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setFolderVisibleLimit((n) => n + 150)}
+                    className="w-full rounded-xl border border-[#242732] bg-[#0D0E12] py-3 text-xs font-semibold text-[#F4F3F0] hover:border-[#E11D48] transition-colors cursor-pointer"
+                  >
+                    Show more songs ({folderBrowser.directTracks.length - folderVisibleLimit} remaining)
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {(subTab === 'albums' || subTab === 'artists') && (
           <div className="space-y-4">
             {(() => {
-              const groups =
-                subTab === 'folders'
-                  ? folderGroups
-                  : subTab === 'albums'
-                  ? albumGroups
-                  : artistGroups;
+              const groups = subTab === 'albums' ? albumGroups : artistGroups;
               const activeTracks = selectedGroup
                 ? groups.find(([name]) => name === selectedGroup)?.[1] || []
                 : null;
@@ -1282,58 +1536,35 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               }
 
               return (
-                <div className="space-y-4">
-                  {subTab === 'folders' && (
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h2 className="font-display text-lg font-bold text-[#F4F3F0]">
-                        Imported Folders
-                      </h2>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light');
-                          onPickFolder();
-                        }}
-                        className="inline-flex items-center gap-2 rounded-lg bg-[#E11D48] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] cursor-pointer"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        <span>Upload Folder</span>
-                      </button>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {groups.map(([groupName, groupTracks]) => (
-                      <button
-                        key={groupName}
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light');
-                          setSelectedGroup(groupName);
-                          exitSelectMode();
-                        }}
-                        className="kago-press-subtle flex items-center gap-3 rounded-xl border border-[#1F2129] bg-[#0D0E12] p-4 text-left hover:border-[#E11D48]/60 transition-colors cursor-pointer"
-                      >
-                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#252834] bg-[#14161E] text-[#E11D48]">
-                          {subTab === 'folders' ? (
-                            <Folder className="h-5 w-5" />
-                          ) : subTab === 'albums' ? (
-                            <Disc3 className="h-5 w-5" />
-                          ) : (
-                            <User className="h-5 w-5" />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <h3 className="truncate font-display text-sm font-bold text-[#F4F3F0]">
-                            {groupName}
-                          </h3>
-                          <p className="mt-0.5 font-mono-tabular text-xs text-[#8E929B]">
-                            {groupTracks.length} {groupTracks.length === 1 ? 'track' : 'tracks'}
-                          </p>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {groups.map(([groupName, groupTracks]) => (
+                    <button
+                      key={groupName}
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setSelectedGroup(groupName);
+                        exitSelectMode();
+                      }}
+                      className="kago-press-subtle flex items-center gap-3 rounded-xl border border-[#1F2129] bg-[#0D0E12] p-4 text-left hover:border-[#E11D48]/60 transition-colors cursor-pointer"
+                    >
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#252834] bg-[#14161E] text-[#E11D48]">
+                        {subTab === 'albums' ? (
+                          <Disc3 className="h-5 w-5" />
+                        ) : (
+                          <User className="h-5 w-5" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <h3 className="truncate font-display text-sm font-bold text-[#F4F3F0]">
+                          {groupName}
+                        </h3>
+                        <p className="mt-0.5 font-mono-tabular text-xs text-[#8E929B]">
+                          {groupTracks.length} {groupTracks.length === 1 ? 'track' : 'tracks'}
+                        </p>
+                      </div>
+                    </button>
+                  ))}
                 </div>
               );
             })()}

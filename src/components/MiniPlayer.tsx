@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { Track } from '../types/audio';
 import { formatDuration } from '../utils/lrcParser';
+import { resolveNativeLocalArtworkUrl } from '../utils/nativeMediaBridge';
 import { triggerHaptic } from '../utils/haptics';
 
 interface MiniPlayerProps {
@@ -67,16 +68,22 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
           className="kago-press-subtle flex min-w-0 flex-1 items-center gap-3 text-left cursor-pointer group"
         >
           <div className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white/[0.06]">
-            {track.artworkUrl ? (
-              <img
-                src={track.artworkUrl}
-                alt={track.title}
-                referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <Music2 className="h-4.5 w-4.5 text-[#E11D48]" />
-            )}
+            {(() => {
+              const artSrc = track.artworkUrl || resolveNativeLocalArtworkUrl(track.localUri);
+              return artSrc ? (
+                <img
+                  src={artSrc}
+                  alt={track.title}
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <Music2 className="h-4.5 w-4.5 text-[#E11D48]" />
+              );
+            })()}
           </div>
 
           <div className="min-w-0 flex-1">

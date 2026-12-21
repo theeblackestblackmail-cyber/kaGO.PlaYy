@@ -11,6 +11,7 @@ import android.database.Cursor;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.Build;
@@ -43,25 +44,34 @@ import com.getcapacitor.BridgeActivity;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -74,11 +84,13 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_PICK_FOLDER = 8802;
     private static final int REQ_RECORD_AUDIO = 8803;
     private static final int REQ_SPEECH_INTENT = 8804;
-    private static final int MAX_FOLDER_SCAN_DEPTH = 10;
-    private static final int MAX_FOLDER_AUDIO_FILES = 500;
+    private static final int MAX_FOLDER_SCAN_DEPTH = 14;
+    private static final int MAX_FOLDER_AUDIO_FILES = 10000;
+    private static final int FOLDER_BATCH_SIZE = 200;
     private static final int MAX_CHUNK_BYTES = 192 * 1024;
     private static final String PREFS_FOLDER = "kago_folder_prefs";
     private static final String KEY_PENDING_REQ = "pending_folder_req_id";
+    private static final String KEY_ALLOWED_TREES = "allowed_tree_prefixes";
     private static final Pattern AUDIO_EXT_PATTERN =
         Pattern.compile("\\.(mp3|flac|wav|ogg|oga|m4a|m4b|aac|opus|webm|wma|aiff|amr|3gp|mp2)$", Pattern.CASE_INSENSITIVE);
 
@@ -93,11 +105,17 @@ public class MainActivity extends BridgeActivity {
     private volatile String lastPartialSpeech = "";
     private SpeechRecognizer activeSpeechRecognizer = null;
     private final ExecutorService networkExecutor = Executors.newFixedThreadPool(4);
+    private final ExecutorService localMediaExecutor = Executors.newFixedThreadPool(6);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Set<String> allowedDocumentUris =
         Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Set<String> allowedTreePrefixes =
         Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Object localServerLock = new Object();
+    private volatile ServerSocket localMediaServer = null;
+    private volatile int localMediaPort = 0;
+    private volatile String localMediaToken = "";
+    private volatile boolean localMediaStopping = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -110,6 +128,8 @@ public class MainActivity extends BridgeActivity {
             pendingFolderRequestId = getSharedPreferences(PREFS_FOLDER, MODE_PRIVATE)
                 .getString(KEY_PENDING_REQ, null);
         }
+        loadPersistedTreePrefixes();
+        startLocalMediaServerAsync();
         attachNativeBridge();
     }
 
@@ -158,7 +178,9 @@ public class MainActivity extends BridgeActivity {
             activeSpeechRecognizer = null;
         }
         super.onDestroy();
+        stopLocalMediaServer();
         networkExecutor.shutdownNow();
+        localMediaExecutor.shutdownNow();
     }
 
     private void attachNativeBridge() {
@@ -236,15 +258,18 @@ public class MainActivity extends BridgeActivity {
             }
 
             final Uri treeUri = data.getData();
-            allowedTreePrefixes.add(treeUri.toString());
+            final String treeUriStr = treeUri.toString();
+            addAllowedTreePrefix(treeUriStr);
             try {
-                getContentResolver().takePersistableUriPermission(
-                    treeUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                );
+                int takeFlags = data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                if (takeFlags == 0) {
+                    takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                }
+                getContentResolver().takePersistableUriPermission(treeUri, takeFlags);
             } catch (Exception ignored) {
             }
 
+            ensureLocalMediaServerRunning();
             networkExecutor.execute(() -> scanDocumentTreeAndEmit(resolvedReqId, treeUri));
             return;
         }
@@ -266,6 +291,489 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    private void loadPersistedTreePrefixes() {
+        try {
+            Set<String> saved = getSharedPreferences(PREFS_FOLDER, MODE_PRIVATE)
+                .getStringSet(KEY_ALLOWED_TREES, null);
+            if (saved != null) {
+                allowedTreePrefixes.addAll(saved);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            for (android.content.UriPermission perm : getContentResolver().getPersistedUriPermissions()) {
+                if (perm.isReadPermission() && perm.getUri() != null) {
+                    allowedTreePrefixes.add(perm.getUri().toString());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void addAllowedTreePrefix(String treeUriStr) {
+        if (treeUriStr == null || treeUriStr.trim().isEmpty()) return;
+        allowedTreePrefixes.add(treeUriStr);
+        try {
+            Set<String> copy = new HashSet<>(allowedTreePrefixes);
+            getSharedPreferences(PREFS_FOLDER, MODE_PRIVATE)
+                .edit()
+                .putStringSet(KEY_ALLOWED_TREES, copy)
+                .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startLocalMediaServerAsync() {
+        localMediaExecutor.execute(this::ensureLocalMediaServerRunning);
+    }
+
+    private boolean ensureLocalMediaServerRunning() {
+        synchronized (localServerLock) {
+            if (localMediaServer != null && !localMediaServer.isClosed() && localMediaPort > 0) {
+                return true;
+            }
+            if (localMediaStopping) {
+                return false;
+            }
+            try {
+                byte[] tokenBytes = new byte[16];
+                new SecureRandom().nextBytes(tokenBytes);
+                StringBuilder hex = new StringBuilder(32);
+                for (byte b : tokenBytes) {
+                    hex.append(String.format(Locale.US, "%02x", b & 0xff));
+                }
+                localMediaToken = hex.toString();
+                ServerSocket server = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
+                server.setReuseAddress(true);
+                localMediaServer = server;
+                localMediaPort = server.getLocalPort();
+                localMediaExecutor.execute(() -> acceptLocalMediaLoop(server));
+                return true;
+            } catch (Throwable ex) {
+                localMediaServer = null;
+                localMediaPort = 0;
+                return false;
+            }
+        }
+    }
+
+    private void stopLocalMediaServer() {
+        localMediaStopping = true;
+        synchronized (localServerLock) {
+            ServerSocket server = localMediaServer;
+            localMediaServer = null;
+            localMediaPort = 0;
+            if (server != null) {
+                try {
+                    server.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void acceptLocalMediaLoop(final ServerSocket server) {
+        while (!localMediaStopping && !server.isClosed()) {
+            try {
+                final Socket client = server.accept();
+                try {
+                    client.setSoTimeout(15000);
+                    client.setTcpNoDelay(true);
+                } catch (Exception ignored) {
+                }
+                localMediaExecutor.execute(() -> handleLocalMediaClient(client));
+            } catch (Throwable ex) {
+                if (localMediaStopping || server.isClosed()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static void sendSimpleHttpResponse(
+        OutputStream out,
+        int statusCode,
+        String reason,
+        String contentType,
+        byte[] body
+    ) {
+        try {
+            byte[] payload = body != null ? body : new byte[0];
+            String headers = "HTTP/1.1 " + statusCode + " " + reason + "\r\n"
+                + "Content-Type: " + contentType + "\r\n"
+                + "Content-Length: " + payload.length + "\r\n"
+                + "Access-Control-Allow-Origin: *\r\n"
+                + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                + "Access-Control-Allow-Headers: Range\r\n"
+                + "Connection: close\r\n\r\n";
+            out.write(headers.getBytes(StandardCharsets.US_ASCII));
+            if (payload.length > 0) {
+                out.write(payload);
+            }
+            out.flush();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String extractQueryParam(String query, String key) {
+        if (query == null || query.isEmpty()) return "";
+        String[] pairs = query.split("&");
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String k = pair.substring(0, eq);
+            if (key.equals(k)) {
+                try {
+                    return URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                } catch (Exception ignored) {
+                    return pair.substring(eq + 1);
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String guessAudioMimeFromName(String nameOrUri) {
+        if (nameOrUri == null) return "audio/mpeg";
+        String lower = nameOrUri.toLowerCase(Locale.US);
+        if (lower.endsWith(".m4a") || lower.endsWith(".m4b") || lower.endsWith(".mp4")) return "audio/mp4";
+        if (lower.endsWith(".flac")) return "audio/flac";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".ogg") || lower.endsWith(".oga") || lower.endsWith(".opus")) return "audio/ogg";
+        if (lower.endsWith(".aac")) return "audio/aac";
+        if (lower.endsWith(".webm")) return "audio/webm";
+        if (lower.endsWith(".3gp")) return "audio/3gpp";
+        return "audio/mpeg";
+    }
+
+    private boolean isAuthorizedDocumentUriInternal(String uriString) {
+        if (uriString == null || uriString.isEmpty()) return false;
+        if (allowedDocumentUris.contains(uriString)) return true;
+        for (String prefix : allowedTreePrefixes) {
+            if (prefix != null && !prefix.isEmpty() && uriString.startsWith(prefix)) {
+                return true;
+            }
+        }
+        try {
+            for (android.content.UriPermission perm : getContentResolver().getPersistedUriPermissions()) {
+                if (perm.isReadPermission() && perm.getUri() != null) {
+                    String p = perm.getUri().toString();
+                    if (uriString.startsWith(p)) {
+                        allowedTreePrefixes.add(p);
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private void handleLocalMediaClient(Socket client) {
+        OutputStream out = null;
+        try {
+            out = client.getOutputStream();
+            BufferedReader reader = new BufferedReader(
+                new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII)
+            );
+            String requestLine = reader.readLine();
+            if (requestLine == null || requestLine.isEmpty()) {
+                return;
+            }
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) {
+                sendSimpleHttpResponse(out, 400, "Bad Request", "text/plain", null);
+                return;
+            }
+            String method = parts[0].toUpperCase(Locale.US);
+            String rawTarget = parts[1];
+
+            String rangeHeader = null;
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                if (line.regionMatches(true, 0, "Range:", 0, 6)) {
+                    rangeHeader = line.substring(6).trim();
+                }
+            }
+
+            if ("OPTIONS".equals(method)) {
+                sendSimpleHttpResponse(out, 204, "No Content", "text/plain", null);
+                return;
+            }
+            if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                sendSimpleHttpResponse(out, 405, "Method Not Allowed", "text/plain", null);
+                return;
+            }
+
+            int qIdx = rawTarget.indexOf('?');
+            String path = qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget;
+            String query = qIdx >= 0 ? rawTarget.substring(qIdx + 1) : "";
+
+            String audioPrefix = "/kago-local/" + localMediaToken;
+            String artPrefix = "/kago-local-art/" + localMediaToken;
+            boolean isArtRequest = path.equals(artPrefix);
+            boolean isAudioRequest = path.equals(audioPrefix);
+
+            if (localMediaToken.isEmpty() || (!isAudioRequest && !isArtRequest)) {
+                sendSimpleHttpResponse(out, 403, "Forbidden", "text/plain", null);
+                return;
+            }
+
+            String uriString = extractQueryParam(query, "uri");
+            if (uriString.isEmpty() || !uriString.startsWith("content://") || !isAuthorizedDocumentUriInternal(uriString)) {
+                sendSimpleHttpResponse(out, 403, "Forbidden", "text/plain", null);
+                return;
+            }
+
+            Uri docUri = Uri.parse(uriString);
+
+            if (isArtRequest) {
+                MediaMetadataRetriever mmr = null;
+                try {
+                    mmr = new MediaMetadataRetriever();
+                    mmr.setDataSource(MainActivity.this, docUri);
+                    byte[] art = mmr.getEmbeddedPicture();
+                    if (art == null || art.length < 32) {
+                        sendSimpleHttpResponse(out, 404, "Not Found", "text/plain", null);
+                        return;
+                    }
+                    String imgMime = isPngBytes(art) ? "image/png" : "image/jpeg";
+                    String headers = "HTTP/1.1 200 OK\r\n"
+                        + "Content-Type: " + imgMime + "\r\n"
+                        + "Content-Length: " + art.length + "\r\n"
+                        + "Cache-Control: private, max-age=86400\r\n"
+                        + "Access-Control-Allow-Origin: *\r\n"
+                        + "Connection: close\r\n\r\n";
+                    out.write(headers.getBytes(StandardCharsets.US_ASCII));
+                    if (!"HEAD".equals(method)) {
+                        out.write(art);
+                    }
+                    out.flush();
+                } catch (Throwable ex) {
+                    sendSimpleHttpResponse(out, 404, "Not Found", "text/plain", null);
+                } finally {
+                    if (mmr != null) {
+                        try {
+                            mmr.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Stream audio file directly from Android SAF ContentResolver with full HTTP Range support
+            long totalSize = -1L;
+            String mimeType = null;
+            String displayName = "";
+            try (Cursor metaCursor = getContentResolver().query(
+                docUri,
+                new String[]{
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                },
+                null,
+                null,
+                null
+            )) {
+                if (metaCursor != null && metaCursor.moveToFirst()) {
+                    if (!metaCursor.isNull(0)) {
+                        totalSize = metaCursor.getLong(0);
+                    }
+                    mimeType = metaCursor.getString(1);
+                    displayName = metaCursor.getString(2);
+                }
+            } catch (Exception ignored) {
+            }
+
+            if (mimeType == null || mimeType.isEmpty() || "application/octet-stream".equalsIgnoreCase(mimeType)) {
+                try {
+                    String resolved = getContentResolver().getType(docUri);
+                    if (resolved != null && !resolved.isEmpty() && !"application/octet-stream".equalsIgnoreCase(resolved)) {
+                        mimeType = resolved;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (mimeType == null || mimeType.isEmpty() || "application/octet-stream".equalsIgnoreCase(mimeType)) {
+                mimeType = guessAudioMimeFromName(displayName != null && !displayName.isEmpty() ? displayName : uriString);
+            }
+
+            ParcelFileDescriptor pfd = null;
+            try {
+                pfd = getContentResolver().openFileDescriptor(docUri, "r");
+                if (pfd != null && totalSize <= 0L) {
+                    long statSize = pfd.getStatSize();
+                    if (statSize > 0L) {
+                        totalSize = statSize;
+                    }
+                }
+            } catch (Throwable ignored) {
+                pfd = null;
+            }
+
+            long rangeStart = 0L;
+            long rangeEnd = totalSize > 0L ? totalSize - 1L : -1L;
+            boolean isPartial = false;
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=") && totalSize > 0L) {
+                String spec = rangeHeader.substring(6).trim();
+                int comma = spec.indexOf(',');
+                if (comma >= 0) spec = spec.substring(0, comma).trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    String startStr = spec.substring(0, dash).trim();
+                    String endStr = spec.substring(dash + 1).trim();
+                    try {
+                        if (!startStr.isEmpty()) {
+                            rangeStart = Long.parseLong(startStr);
+                            rangeEnd = !endStr.isEmpty() ? Long.parseLong(endStr) : totalSize - 1L;
+                        } else if (!endStr.isEmpty()) {
+                            long suffix = Long.parseLong(endStr);
+                            rangeStart = Math.max(0L, totalSize - suffix);
+                            rangeEnd = totalSize - 1L;
+                        }
+                        if (rangeStart >= totalSize) {
+                            String err416 = "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                                + "Content-Range: bytes */" + totalSize + "\r\n"
+                                + "Access-Control-Allow-Origin: *\r\n"
+                                + "Connection: close\r\n\r\n";
+                            out.write(err416.getBytes(StandardCharsets.US_ASCII));
+                            out.flush();
+                            return;
+                        }
+                        rangeEnd = Math.min(rangeEnd, totalSize - 1L);
+                        isPartial = true;
+                    } catch (NumberFormatException ignored) {
+                        rangeStart = 0L;
+                        rangeEnd = totalSize - 1L;
+                        isPartial = false;
+                    }
+                }
+            }
+
+            long contentLength = totalSize > 0L ? Math.max(0L, rangeEnd - rangeStart + 1L) : -1L;
+            StringBuilder headers = new StringBuilder();
+            headers.append(isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+            headers.append("Content-Type: ").append(mimeType).append("\r\n");
+            headers.append("Accept-Ranges: ").append(totalSize > 0L ? "bytes" : "none").append("\r\n");
+            headers.append("Access-Control-Allow-Origin: *\r\n");
+            headers.append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n");
+            headers.append("Cache-Control: no-store\r\n");
+            if (isPartial) {
+                headers.append("Content-Range: bytes ")
+                    .append(rangeStart).append("-").append(rangeEnd).append("/").append(totalSize).append("\r\n");
+            }
+            if (contentLength >= 0L) {
+                headers.append("Content-Length: ").append(contentLength).append("\r\n");
+            }
+            headers.append("Connection: close\r\n\r\n");
+            out.write(headers.toString().getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            if ("HEAD".equals(method)) {
+                return;
+            }
+
+            byte[] buf = new byte[64 * 1024];
+            if (pfd != null) {
+                try (ParcelFileDescriptor autoClose = pfd;
+                     FileInputStream fis = new FileInputStream(autoClose.getFileDescriptor())) {
+                    if (rangeStart > 0L) {
+                        fis.getChannel().position(rangeStart);
+                    }
+                    long remaining = contentLength >= 0L ? contentLength : Long.MAX_VALUE;
+                    while (remaining > 0L) {
+                        int toRead = (int) Math.min(buf.length, remaining);
+                        int n = fis.read(buf, 0, toRead);
+                        if (n <= 0) break;
+                        out.write(buf, 0, n);
+                        remaining -= n;
+                    }
+                    out.flush();
+                    return;
+                } catch (Throwable ignored) {
+                    // Client disconnected or virtual provider requires InputStream
+                } finally {
+                    pfd = null;
+                }
+            }
+
+            try (InputStream in = getContentResolver().openInputStream(docUri)) {
+                if (in == null) return;
+                if (rangeStart > 0L) {
+                    long skipRem = rangeStart;
+                    while (skipRem > 0L) {
+                        long skipped = in.skip(skipRem);
+                        if (skipped > 0L) {
+                            skipRem -= skipped;
+                        } else {
+                            int n = in.read(buf, 0, (int) Math.min(buf.length, skipRem));
+                            if (n <= 0) break;
+                            skipRem -= n;
+                        }
+                    }
+                }
+                long remaining = contentLength >= 0L ? contentLength : Long.MAX_VALUE;
+                while (remaining > 0L) {
+                    int toRead = (int) Math.min(buf.length, remaining);
+                    int n = in.read(buf, 0, toRead);
+                    if (n <= 0) break;
+                    out.write(buf, 0, n);
+                    remaining -= n;
+                }
+                out.flush();
+            }
+        } catch (Throwable ignored) {
+            if (out != null) {
+                try {
+                    sendSimpleHttpResponse(out, 500, "Internal Error", "text/plain", null);
+                } catch (Exception ignored2) {
+                }
+            }
+        } finally {
+            try {
+                client.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private Map<String, Long> loadMediaStoreDurationMapBestEffort() {
+        Map<String, Long> map = new HashMap<>();
+        try {
+            String[] proj = new String[]{
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.SIZE,
+                MediaStore.Audio.Media.DURATION
+            };
+            try (Cursor c = getContentResolver().query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                proj,
+                null,
+                null,
+                null
+            )) {
+                if (c != null) {
+                    int iName = c.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME);
+                    int iSize = c.getColumnIndex(MediaStore.Audio.Media.SIZE);
+                    int iDur = c.getColumnIndex(MediaStore.Audio.Media.DURATION);
+                    while (c.moveToNext()) {
+                        String n = iName >= 0 ? c.getString(iName) : null;
+                        long s = (iSize >= 0 && !c.isNull(iSize)) ? c.getLong(iSize) : 0L;
+                        long d = (iDur >= 0 && !c.isNull(iDur)) ? c.getLong(iDur) : 0L;
+                        if (n != null && d > 0L) {
+                            map.put(n.toLowerCase(Locale.US) + "|" + s, d);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Optional fast path: never fail folder scan if MediaStore permission isn't granted
+        }
+        return map;
     }
 
     private void scanDocumentTreeAndEmit(String requestId, Uri treeUri) {
@@ -305,6 +813,8 @@ public class MainActivity extends BridgeActivity {
                 }
             }
 
+            Map<String, Long> durationLookup = loadMediaStoreDurationMapBestEffort();
+
             String[] projection = new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -313,14 +823,17 @@ public class MainActivity extends BridgeActivity {
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED
             };
 
-            JSONArray filesArray = new JSONArray();
+            JSONArray batchArray = new JSONArray();
             Set<String> visitedDocs = new HashSet<>();
             Deque<String[]> queue = new ArrayDeque<>();
             queue.add(new String[]{treeDocId, rootFolder, "0"});
             boolean anyQuerySucceeded = false;
             String lastQueryError = "";
+            int totalFound = 0;
+            boolean emittedAnyBatch = false;
+            int subfolderCount = 0;
 
-            while (!queue.isEmpty() && filesArray.length() < MAX_FOLDER_AUDIO_FILES) {
+            while (!queue.isEmpty() && totalFound < MAX_FOLDER_AUDIO_FILES) {
                 String[] node = queue.poll();
                 if (node == null) continue;
                 String currentDocId = node[0];
@@ -339,7 +852,7 @@ public class MainActivity extends BridgeActivity {
                     int idxSize = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
                     int idxMod = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
 
-                    while (cursor.moveToNext() && filesArray.length() < MAX_FOLDER_AUDIO_FILES) {
+                    while (cursor.moveToNext() && totalFound < MAX_FOLDER_AUDIO_FILES) {
                         String childId = idxId >= 0 ? cursor.getString(idxId) : null;
                         String name = idxName >= 0 ? cursor.getString(idxName) : null;
                         String mime = idxMime >= 0 ? cursor.getString(idxMime) : null;
@@ -350,6 +863,7 @@ public class MainActivity extends BridgeActivity {
 
                         if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                             if (depth < MAX_FOLDER_SCAN_DEPTH) {
+                                subfolderCount++;
                                 queue.add(new String[]{
                                     childId,
                                     currentPath + "/" + name,
@@ -370,28 +884,49 @@ public class MainActivity extends BridgeActivity {
 
                         Uri childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId);
                         String uriString = childUri.toString();
-                        allowedDocumentUris.add(uriString);
+
+                        Long durMs = durationLookup.get(name.toLowerCase(Locale.US) + "|" + size);
+                        int durationSec = (durMs != null && durMs > 0L)
+                            ? (int) Math.max(1L, Math.round(durMs / 1000.0))
+                            : 0;
 
                         JSONObject fileObj = new JSONObject();
                         fileObj.put("uri", uriString);
                         fileObj.put("name", name);
-                        fileObj.put("mimeType", lowerMime.isEmpty() ? "audio/mpeg" : lowerMime);
+                        fileObj.put("mimeType", lowerMime.isEmpty() ? guessAudioMimeFromName(name) : lowerMime);
                         fileObj.put("size", Math.max(0L, size));
                         fileObj.put("lastModified", lastMod);
                         fileObj.put("folderPath", currentPath);
-                        filesArray.put(fileObj);
+                        if (durationSec > 0) {
+                            fileObj.put("durationSec", durationSec);
+                        }
+                        batchArray.put(fileObj);
+                        totalFound++;
+
+                        if (batchArray.length() >= FOLDER_BATCH_SIZE) {
+                            emittedAnyBatch = true;
+                            emitFolderBatchEvent(requestId, rootFolder, treeUri.toString(), totalFound, subfolderCount, batchArray);
+                            batchArray = new JSONArray();
+                        }
                     }
                 } catch (Exception qEx) {
                     lastQueryError = qEx.getMessage() != null ? qEx.getMessage() : "Folder permission query error.";
                 }
             }
 
-            if (!anyQuerySucceeded && filesArray.length() == 0 && !lastQueryError.isEmpty()) {
-                emitFolderEvent(requestId, false, false, rootFolder, new JSONArray(), lastQueryError);
+            if (!anyQuerySucceeded && totalFound == 0 && !lastQueryError.isEmpty()) {
+                emitFolderEvent(requestId, false, false, rootFolder, new JSONArray(), lastQueryError, treeUri.toString(), 0, false, 0);
                 return;
             }
 
-            emitFolderEvent(requestId, true, false, rootFolder, filesArray, "");
+            if (emittedAnyBatch) {
+                if (batchArray.length() > 0) {
+                    emitFolderBatchEvent(requestId, rootFolder, treeUri.toString(), totalFound, subfolderCount, batchArray);
+                }
+                emitFolderEvent(requestId, true, false, rootFolder, new JSONArray(), "", treeUri.toString(), totalFound, true, subfolderCount);
+            } else {
+                emitFolderEvent(requestId, true, false, rootFolder, batchArray, "", treeUri.toString(), totalFound, false, subfolderCount);
+            }
         } catch (Exception ex) {
             emitFolderEvent(
                 requestId,
@@ -399,8 +934,33 @@ public class MainActivity extends BridgeActivity {
                 false,
                 "",
                 new JSONArray(),
-                ex.getMessage() != null ? ex.getMessage() : "Unable to read folder contents."
+                ex.getMessage() != null ? ex.getMessage() : "Unable to read folder contents.",
+                treeUri != null ? treeUri.toString() : "",
+                0,
+                false,
+                0
             );
+        }
+    }
+
+    private void emitFolderBatchEvent(
+        String requestId,
+        String rootFolder,
+        String treeUri,
+        int totalFound,
+        int subfolderCount,
+        JSONArray files
+    ) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("requestId", requestId);
+            payload.put("rootFolder", rootFolder);
+            payload.put("treeUri", treeUri);
+            payload.put("scanned", totalFound);
+            payload.put("subfolderCount", subfolderCount);
+            payload.put("files", files);
+            dispatchJsEvent("kago-native-folder-batch", payload.toString());
+        } catch (Exception ignored) {
         }
     }
 
@@ -412,12 +972,31 @@ public class MainActivity extends BridgeActivity {
         JSONArray files,
         String error
     ) {
+        emitFolderEvent(requestId, ok, cancelled, rootFolder, files, error, "", files != null ? files.length() : 0, false, 0);
+    }
+
+    private void emitFolderEvent(
+        String requestId,
+        boolean ok,
+        boolean cancelled,
+        String rootFolder,
+        JSONArray files,
+        String error,
+        String treeUri,
+        int totalCount,
+        boolean streamedBatches,
+        int subfolderCount
+    ) {
         try {
             JSONObject payload = new JSONObject();
             payload.put("requestId", requestId);
             payload.put("ok", ok);
             payload.put("cancelled", cancelled);
             payload.put("rootFolder", rootFolder);
+            payload.put("treeUri", treeUri);
+            payload.put("totalCount", totalCount);
+            payload.put("streamedBatches", streamedBatches);
+            payload.put("subfolderCount", subfolderCount);
             payload.put("files", files);
             payload.put("error", error);
             dispatchJsEvent("kago-native-folder", payload.toString());
@@ -1263,6 +1842,560 @@ public class MainActivity extends BridgeActivity {
         return copied;
     }
 
+    private static boolean isAllowedArtworkUrl(String urlString) {
+        if (urlString == null || !urlString.startsWith("https://")) return false;
+        try {
+            Uri uri = Uri.parse(urlString);
+            String host = uri.getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.US);
+            if ("localhost".equals(lower)
+                || "127.0.0.1".equals(lower)
+                || "0.0.0.0".equals(lower)
+                || lower.startsWith("10.")
+                || lower.startsWith("192.168.")
+                || lower.startsWith("169.254.")
+                || lower.matches("^172\\.(1[6-9]|2\\d|3[0-1])\\..*")) {
+                return false;
+            }
+            return "i.ytimg.com".equals(lower)
+                || "img.youtube.com".equals(lower)
+                || "yt3.ggpht.com".equals(lower)
+                || "lh3.googleusercontent.com".equals(lower)
+                || "sndcdn.com".equals(lower)
+                || lower.endsWith(".sndcdn.com")
+                || "mzstatic.com".equals(lower)
+                || lower.endsWith(".mzstatic.com")
+                || "audius.co".equals(lower)
+                || lower.endsWith(".audius.co")
+                || "audius.org".equals(lower)
+                || lower.endsWith(".audius.org")
+                || "audiusrules.com".equals(lower)
+                || lower.endsWith(".audiusrules.com");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static byte[] downloadArtworkBytes(String artworkUrl) {
+        if (!isAllowedArtworkUrl(artworkUrl)) return null;
+        String current = artworkUrl.trim();
+        for (int hops = 0; hops < 4; hops++) {
+            if (!isAllowedArtworkUrl(current)) return null;
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(current);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(8000);
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                );
+                conn.setRequestProperty("Accept", "image/jpeg,image/png,image/*;q=0.8");
+                int status = conn.getResponseCode();
+                if (status == HttpURLConnection.HTTP_MOVED_PERM
+                    || status == HttpURLConnection.HTTP_MOVED_TEMP
+                    || status == HttpURLConnection.HTTP_SEE_OTHER
+                    || status == 307
+                    || status == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (loc == null || loc.trim().isEmpty()) return null;
+                    current = new URL(url, loc.trim()).toString();
+                    continue;
+                }
+                if (status < 200 || status >= 300) return null;
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int total = 0;
+                try (InputStream in = conn.getInputStream()) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > 2 * 1024 * 1024) return null;
+                        out.write(buf, 0, n);
+                    }
+                }
+                byte[] data = out.toByteArray();
+                if (data.length < 256) return null;
+                if (isJpegBytes(data) || isPngBytes(data)) {
+                    return data;
+                }
+                return null;
+            } catch (Exception ignored) {
+                return null;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
+    private static boolean isJpegBytes(byte[] b) {
+        return b != null && b.length >= 3
+            && (b[0] & 0xFF) == 0xFF
+            && (b[1] & 0xFF) == 0xD8
+            && (b[2] & 0xFF) == 0xFF;
+    }
+
+    private static boolean isPngBytes(byte[] b) {
+        return b != null && b.length >= 8
+            && (b[0] & 0xFF) == 0x89
+            && b[1] == 0x50
+            && b[2] == 0x4E
+            && b[3] == 0x47
+            && b[4] == 0x0D
+            && b[5] == 0x0A
+            && b[6] == 0x1A
+            && b[7] == 0x0A;
+    }
+
+    private static void writeBeInt32(OutputStream out, int val) throws Exception {
+        out.write((val >>> 24) & 0xFF);
+        out.write((val >>> 16) & 0xFF);
+        out.write((val >>> 8) & 0xFF);
+        out.write(val & 0xFF);
+    }
+
+    private static void writeBeInt32At(byte[] buf, int offset, int val) {
+        buf[offset] = (byte) ((val >>> 24) & 0xFF);
+        buf[offset + 1] = (byte) ((val >>> 16) & 0xFF);
+        buf[offset + 2] = (byte) ((val >>> 8) & 0xFF);
+        buf[offset + 3] = (byte) (val & 0xFF);
+    }
+
+    private static void writeBeInt64At(byte[] buf, int offset, long val) {
+        for (int i = 0; i < 8; i++) {
+            buf[offset + i] = (byte) ((val >>> (56 - i * 8)) & 0xFF);
+        }
+    }
+
+    private static long readBeUInt32(byte[] buf, int offset) {
+        return ((long) (buf[offset] & 0xFF) << 24)
+            | ((long) (buf[offset + 1] & 0xFF) << 16)
+            | ((long) (buf[offset + 2] & 0xFF) << 8)
+            | ((long) (buf[offset + 3] & 0xFF));
+    }
+
+    private static long readBeInt64(byte[] buf, int offset) {
+        long val = 0L;
+        for (int i = 0; i < 8; i++) {
+            val = (val << 8) | (buf[offset + i] & 0xFFL);
+        }
+        return val;
+    }
+
+    private static void writeSyncSafeInt(OutputStream out, int val) throws Exception {
+        out.write((val >>> 21) & 0x7F);
+        out.write((val >>> 14) & 0x7F);
+        out.write((val >>> 7) & 0x7F);
+        out.write(val & 0x7F);
+    }
+
+    private static byte[] buildId3v23TextFrame(String frameId, String text) throws Exception {
+        if (text == null || text.trim().isEmpty()) return new byte[0];
+        byte[] strBytes = text.trim().getBytes(StandardCharsets.UTF_16LE);
+        int payloadLen = 1 + 2 + strBytes.length; // encoding(0x01) + BOM(FF FE) + UTF-16LE bytes
+        ByteArrayOutputStream out = new ByteArrayOutputStream(10 + payloadLen);
+        out.write(frameId.getBytes(StandardCharsets.US_ASCII));
+        writeBeInt32(out, payloadLen);
+        out.write(0);
+        out.write(0);
+        out.write(0x01); // UTF-16 with BOM
+        out.write(0xFF);
+        out.write(0xFE);
+        out.write(strBytes);
+        return out.toByteArray();
+    }
+
+    private static byte[] buildId3v23ApicFrame(byte[] imageBytes, String imageMime) throws Exception {
+        if (imageBytes == null || imageBytes.length == 0) return new byte[0];
+        byte[] mimeBytes = imageMime.getBytes(StandardCharsets.US_ASCII);
+        int payloadLen = 1 + mimeBytes.length + 1 + 1 + 1 + imageBytes.length;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(10 + payloadLen);
+        out.write("APIC".getBytes(StandardCharsets.US_ASCII));
+        writeBeInt32(out, payloadLen);
+        out.write(0);
+        out.write(0);
+        out.write(0x00); // ISO-8859-1 mime/description
+        out.write(mimeBytes);
+        out.write(0x00); // mime null terminator
+        out.write(0x03); // Picture type: Cover (front)
+        out.write(0x00); // empty description null terminator
+        out.write(imageBytes);
+        return out.toByteArray();
+    }
+
+    private static void embedMp3Id3v23(
+        File targetFile,
+        String title,
+        String artist,
+        String album,
+        byte[] imageBytes
+    ) {
+        if (targetFile == null || !targetFile.exists()) return;
+        File tempFile = new File(targetFile.getParentFile(), targetFile.getName() + ".tagged");
+        try {
+            byte[] header = new byte[10];
+            long skipBytes = 0L;
+            try (FileInputStream fis = new FileInputStream(targetFile)) {
+                int r = fis.read(header);
+                if (r == 10 && header[0] == 'I' && header[1] == 'D' && header[2] == '3') {
+                    int verMajor = header[3] & 0xFF;
+                    int flags = header[5] & 0xFF;
+                    int syncSize = ((header[6] & 0x7F) << 21)
+                        | ((header[7] & 0x7F) << 14)
+                        | ((header[8] & 0x7F) << 7)
+                        | (header[9] & 0x7F);
+                    skipBytes = 10L + syncSize + (verMajor == 4 && (flags & 0x10) != 0 ? 10L : 0L);
+                }
+            }
+            if (skipBytes >= targetFile.length()) {
+                skipBytes = 0L;
+            }
+
+            ByteArrayOutputStream frames = new ByteArrayOutputStream();
+            frames.write(buildId3v23TextFrame("TIT2", title));
+            frames.write(buildId3v23TextFrame("TPE1", artist));
+            frames.write(buildId3v23TextFrame("TALB", album));
+            if (imageBytes != null && imageBytes.length > 0) {
+                String mime = isPngBytes(imageBytes) ? "image/png" : "image/jpeg";
+                frames.write(buildId3v23ApicFrame(imageBytes, mime));
+            }
+            byte[] framesBytes = frames.toByteArray();
+            if (framesBytes.length == 0) return;
+
+            try (FileInputStream in = new FileInputStream(targetFile);
+                 FileOutputStream out = new FileOutputStream(tempFile)) {
+                out.write('I');
+                out.write('D');
+                out.write('3');
+                out.write(0x03); // ID3v2.3
+                out.write(0x00);
+                out.write(0x00);
+                writeSyncSafeInt(out, framesBytes.length);
+                out.write(framesBytes);
+
+                long rem = skipBytes;
+                byte[] buf = new byte[32768];
+                while (rem > 0) {
+                    long s = in.skip(rem);
+                    if (s > 0) {
+                        rem -= s;
+                    } else {
+                        int n = in.read(buf, 0, (int) Math.min(buf.length, rem));
+                        if (n <= 0) break;
+                        rem -= n;
+                    }
+                }
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+
+            if (tempFile.length() > targetFile.length() - skipBytes) {
+                //noinspection ResultOfMethodCallIgnored
+                targetFile.delete();
+                if (!tempFile.renameTo(targetFile)) {
+                    // Fallback copy if renameTo fails across paths
+                    try (FileInputStream in = new FileInputStream(tempFile);
+                         FileOutputStream out = new FileOutputStream(targetFile)) {
+                        byte[] buf = new byte[32768];
+                        int n;
+                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                        out.flush();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Keep original untagged file untouched on any unexpected error
+        } finally {
+            if (tempFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tempFile.delete();
+            }
+        }
+    }
+
+    private static byte[] buildMp4Box(byte[] fourcc, byte[] payload) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(8 + payload.length);
+        writeBeInt32(out, 8 + payload.length);
+        out.write(fourcc);
+        out.write(payload);
+        return out.toByteArray();
+    }
+
+    private static byte[] buildMp4IlstItem(byte[] itemType, int dataType, byte[] dataBytes) throws Exception {
+        ByteArrayOutputStream dataPayload = new ByteArrayOutputStream(8 + dataBytes.length);
+        writeBeInt32(dataPayload, dataType);
+        writeBeInt32(dataPayload, 0); // locale
+        dataPayload.write(dataBytes);
+        byte[] dataBox = buildMp4Box(new byte[]{'d', 'a', 't', 'a'}, dataPayload.toByteArray());
+        return buildMp4Box(itemType, dataBox);
+    }
+
+    private static byte[] buildMp4UdtaBox(String title, String artist, String album, byte[] imageBytes) throws Exception {
+        ByteArrayOutputStream ilstPayload = new ByteArrayOutputStream();
+        if (title != null && !title.trim().isEmpty()) {
+            ilstPayload.write(buildMp4IlstItem(
+                new byte[]{(byte) 0xA9, 'n', 'a', 'm'},
+                1,
+                title.trim().getBytes(StandardCharsets.UTF_8)
+            ));
+        }
+        if (artist != null && !artist.trim().isEmpty()) {
+            ilstPayload.write(buildMp4IlstItem(
+                new byte[]{(byte) 0xA9, 'A', 'R', 'T'},
+                1,
+                artist.trim().getBytes(StandardCharsets.UTF_8)
+            ));
+        }
+        if (album != null && !album.trim().isEmpty()) {
+            ilstPayload.write(buildMp4IlstItem(
+                new byte[]{(byte) 0xA9, 'a', 'l', 'b'},
+                1,
+                album.trim().getBytes(StandardCharsets.UTF_8)
+            ));
+        }
+        if (imageBytes != null && imageBytes.length > 0) {
+            int imgType = isPngBytes(imageBytes) ? 14 : 13; // 14 = PNG, 13 = JPEG
+            ilstPayload.write(buildMp4IlstItem(new byte[]{'c', 'o', 'v', 'r'}, imgType, imageBytes));
+        }
+        byte[] ilstContent = ilstPayload.toByteArray();
+        if (ilstContent.length == 0) return new byte[0];
+        byte[] ilstBox = buildMp4Box(new byte[]{'i', 'l', 's', 't'}, ilstContent);
+
+        // Minimal valid Apple iTunes metadata handler box ('hdlr')
+        ByteArrayOutputStream hdlrPayload = new ByteArrayOutputStream(25);
+        writeBeInt32(hdlrPayload, 0); // version + flags
+        writeBeInt32(hdlrPayload, 0); // pre_defined
+        hdlrPayload.write(new byte[]{'m', 'd', 'i', 'r'}); // handler_type
+        hdlrPayload.write(new byte[]{'a', 'p', 'p', 'l'}); // reserved manufacturer
+        writeBeInt32(hdlrPayload, 0); // reserved
+        writeBeInt32(hdlrPayload, 0); // reserved
+        hdlrPayload.write(0x00); // empty name terminator
+        byte[] hdlrBox = buildMp4Box(new byte[]{'h', 'd', 'l', 'r'}, hdlrPayload.toByteArray());
+
+        ByteArrayOutputStream metaPayload = new ByteArrayOutputStream(4 + hdlrBox.length + ilstBox.length);
+        writeBeInt32(metaPayload, 0); // version + flags
+        metaPayload.write(hdlrBox);
+        metaPayload.write(ilstBox);
+        byte[] metaBox = buildMp4Box(new byte[]{'m', 'e', 't', 'a'}, metaPayload.toByteArray());
+        return buildMp4Box(new byte[]{'u', 'd', 't', 'a'}, metaBox);
+    }
+
+    private static boolean boxTypeEquals(byte[] data, int offset, String fourcc) {
+        if (offset + 4 > data.length) return false;
+        return data[offset] == (byte) fourcc.charAt(0)
+            && data[offset + 1] == (byte) fourcc.charAt(1)
+            && data[offset + 2] == (byte) fourcc.charAt(2)
+            && data[offset + 3] == (byte) fourcc.charAt(3);
+    }
+
+    private static void shiftMp4ChunkOffsets(byte[] data, int start, int end, long delta) {
+        int pos = start;
+        while (pos + 8 <= end) {
+            long size = readBeUInt32(data, pos);
+            int headerSize = 8;
+            if (size == 1 && pos + 16 <= end) {
+                size = readBeInt64(data, pos + 8);
+                headerSize = 16;
+            } else if (size == 0) {
+                size = end - pos;
+            }
+            if (size < headerSize || pos + size > end) break;
+            int boxEnd = (int) (pos + size);
+            if (boxTypeEquals(data, pos + 4, "stco")) {
+                if (pos + headerSize + 8 <= boxEnd) {
+                    long count = readBeUInt32(data, pos + headerSize + 4);
+                    int entryPos = pos + headerSize + 8;
+                    for (long i = 0; i < count && entryPos + 4 <= boxEnd; i++, entryPos += 4) {
+                        long updated = readBeUInt32(data, entryPos) + delta;
+                        writeBeInt32At(data, entryPos, (int) (updated & 0xFFFFFFFFL));
+                    }
+                }
+            } else if (boxTypeEquals(data, pos + 4, "co64")) {
+                if (pos + headerSize + 8 <= boxEnd) {
+                    long count = readBeUInt32(data, pos + headerSize + 4);
+                    int entryPos = pos + headerSize + 8;
+                    for (long i = 0; i < count && entryPos + 8 <= boxEnd; i++, entryPos += 8) {
+                        long updated = readBeInt64(data, entryPos) + delta;
+                        writeBeInt64At(data, entryPos, updated);
+                    }
+                }
+            } else if (
+                boxTypeEquals(data, pos + 4, "moov")
+                || boxTypeEquals(data, pos + 4, "trak")
+                || boxTypeEquals(data, pos + 4, "mdia")
+                || boxTypeEquals(data, pos + 4, "minf")
+                || boxTypeEquals(data, pos + 4, "stbl")
+            ) {
+                shiftMp4ChunkOffsets(data, pos + headerSize, boxEnd, delta);
+            }
+            pos = boxEnd;
+        }
+    }
+
+    private static void embedMp4MetadataAndCover(
+        File targetFile,
+        String title,
+        String artist,
+        String album,
+        byte[] imageBytes
+    ) {
+        if (targetFile == null || !targetFile.exists()) return;
+        long fileLen = targetFile.length();
+        // Keep in-memory rewrite safe on mobile devices
+        if (fileLen < 32L || fileLen > 48L * 1024L * 1024L) return;
+
+        File tempFile = new File(targetFile.getParentFile(), targetFile.getName() + ".mp4tag");
+        try {
+            byte[] fileBytes = new byte[(int) fileLen];
+            try (FileInputStream in = new FileInputStream(targetFile)) {
+                int off = 0;
+                while (off < fileBytes.length) {
+                    int n = in.read(fileBytes, off, fileBytes.length - off);
+                    if (n <= 0) break;
+                    off += n;
+                }
+                if (off != fileBytes.length) return;
+            }
+
+            int pos = 0;
+            int moovStart = -1;
+            int moovEnd = -1;
+            int moovHeaderSize = 8;
+            int firstMdatStart = -1;
+            boolean hasMoof = false;
+
+            while (pos + 8 <= fileBytes.length) {
+                long size = readBeUInt32(fileBytes, pos);
+                int hdr = 8;
+                if (size == 1 && pos + 16 <= fileBytes.length) {
+                    size = readBeInt64(fileBytes, pos + 8);
+                    hdr = 16;
+                } else if (size == 0) {
+                    size = fileBytes.length - pos;
+                }
+                if (size < hdr || pos + size > fileBytes.length) return;
+                int boxEnd = (int) (pos + size);
+                if (boxTypeEquals(fileBytes, pos + 4, "moov") && moovStart < 0) {
+                    moovStart = pos;
+                    moovEnd = boxEnd;
+                    moovHeaderSize = hdr;
+                } else if (boxTypeEquals(fileBytes, pos + 4, "mdat") && firstMdatStart < 0) {
+                    firstMdatStart = pos;
+                } else if (boxTypeEquals(fileBytes, pos + 4, "moof")) {
+                    hasMoof = true;
+                }
+                pos = boxEnd;
+            }
+
+            if (moovStart < 0 || moovEnd <= moovStart + moovHeaderSize) return;
+            byte[] udtaBox = buildMp4UdtaBox(title, artist, album, imageBytes);
+            if (udtaBox.length == 0) return;
+
+            ByteArrayOutputStream moovChildren = new ByteArrayOutputStream();
+            int cpos = moovStart + moovHeaderSize;
+            while (cpos + 8 <= moovEnd) {
+                long csize = readBeUInt32(fileBytes, cpos);
+                int chdr = 8;
+                if (csize == 1 && cpos + 16 <= moovEnd) {
+                    csize = readBeInt64(fileBytes, cpos + 8);
+                    chdr = 16;
+                } else if (csize == 0) {
+                    csize = moovEnd - cpos;
+                }
+                if (csize < chdr || cpos + csize > moovEnd) return;
+                int cend = (int) (cpos + csize);
+                if (!boxTypeEquals(fileBytes, cpos + 4, "udta")) {
+                    moovChildren.write(fileBytes, cpos, cend - cpos);
+                }
+                cpos = cend;
+            }
+            moovChildren.write(udtaBox);
+
+            byte[] newMoov = buildMp4Box(new byte[]{'m', 'o', 'o', 'v'}, moovChildren.toByteArray());
+            int oldMoovSize = moovEnd - moovStart;
+            long delta = (long) newMoov.length - (long) oldMoovSize;
+
+            // Shift absolute chunk offsets (stco/co64) when non-fragmented moov precedes mdat
+            if (!hasMoof && firstMdatStart >= 0 && moovStart < firstMdatStart && delta != 0L) {
+                shiftMp4ChunkOffsets(newMoov, 8, newMoov.length, delta);
+            }
+
+            try (FileOutputStream out = new FileOutputStream(tempFile)) {
+                out.write(fileBytes, 0, moovStart);
+                out.write(newMoov);
+                out.write(fileBytes, moovEnd, fileBytes.length - moovEnd);
+                out.flush();
+            }
+
+            if (tempFile.length() > 32L) {
+                //noinspection ResultOfMethodCallIgnored
+                targetFile.delete();
+                if (!tempFile.renameTo(targetFile)) {
+                    try (FileInputStream in = new FileInputStream(tempFile);
+                         FileOutputStream out = new FileOutputStream(targetFile)) {
+                        byte[] buf = new byte[32768];
+                        int n;
+                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                        out.flush();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Leave original file untouched on any parsing error
+        } finally {
+            if (tempFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tempFile.delete();
+            }
+        }
+    }
+
+    private static void tagDownloadedAudioFile(
+        File readyFile,
+        String fileName,
+        String mimeType,
+        String title,
+        String artist,
+        String album,
+        String artworkUrl
+    ) {
+        if (readyFile == null || !readyFile.exists() || readyFile.length() < 256L) return;
+        byte[] header = new byte[12];
+        int hRead = 0;
+        try (FileInputStream fis = new FileInputStream(readyFile)) {
+            hRead = fis.read(header);
+        } catch (Exception ignored) {
+            return;
+        }
+        boolean isMp4Container = hRead >= 8 && boxTypeEquals(header, 4, "ftyp");
+        String lowerName = fileName != null ? fileName.toLowerCase(Locale.US) : "";
+        String lowerMime = mimeType != null ? mimeType.toLowerCase(Locale.US) : "";
+        boolean isMp3Container = !isMp4Container && (
+            lowerName.endsWith(".mp3")
+                || lowerMime.contains("mpeg")
+                || (hRead >= 3 && header[0] == 'I' && header[1] == 'D' && header[2] == '3')
+                || (hRead >= 2 && (header[0] & 0xFF) == 0xFF && (header[1] & 0xE0) == 0xE0)
+        );
+        if (!isMp4Container && !isMp3Container) return;
+
+        byte[] imageBytes = downloadArtworkBytes(artworkUrl);
+        if (isMp4Container) {
+            embedMp4MetadataAndCover(readyFile, title, artist, album, imageBytes);
+        } else {
+            embedMp3Id3v23(readyFile, title, artist, album, imageBytes);
+        }
+    }
+
     private void enterPipInternal() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
@@ -1470,6 +2603,43 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String getLocalMediaBaseUrl() {
+            if (!ensureLocalMediaServerRunning() || localMediaPort <= 0 || localMediaToken.isEmpty()) {
+                return "";
+            }
+            return "http://127.0.0.1:" + localMediaPort + "/kago-local/" + localMediaToken;
+        }
+
+        @JavascriptInterface
+        public String getLocalArtworkBaseUrl() {
+            if (!ensureLocalMediaServerRunning() || localMediaPort <= 0 || localMediaToken.isEmpty()) {
+                return "";
+            }
+            return "http://127.0.0.1:" + localMediaPort + "/kago-local-art/" + localMediaToken;
+        }
+
+        @JavascriptInterface
+        public void rescanFolderTreeAsync(final String requestId, final String treeUriString) {
+            if (treeUriString == null || treeUriString.trim().isEmpty() || !isAuthorizedDocumentUriInternal(treeUriString)) {
+                emitFolderEvent(requestId, false, false, "", new JSONArray(), "Folder permission expired. Please re-pick the folder.");
+                return;
+            }
+            ensureLocalMediaServerRunning();
+            networkExecutor.execute(() -> scanDocumentTreeAndEmit(requestId, Uri.parse(treeUriString)));
+        }
+
+        @JavascriptInterface
+        public String getPersistedFolderTreesJson() {
+            JSONArray arr = new JSONArray();
+            for (String prefix : allowedTreePrefixes) {
+                if (prefix != null && !prefix.isEmpty()) {
+                    arr.put(prefix);
+                }
+            }
+            return arr.toString();
+        }
+
+        @JavascriptInterface
         public void pickFolderNative(final String requestId) {
             savePendingFolderRequestId(requestId);
             runOnUiThread(() -> {
@@ -1490,27 +2660,14 @@ public class MainActivity extends BridgeActivity {
                         false,
                         "",
                         new JSONArray(),
-                        "Native folder picker unavailable."
+                        "Android folder picker is unavailable on this device."
                     );
                 }
             });
         }
 
         private boolean isAuthorizedDocumentUri(String uriString) {
-            if (uriString == null || uriString.isEmpty()) return false;
-            if (allowedDocumentUris.contains(uriString)) return true;
-            for (String prefix : allowedTreePrefixes) {
-                if (uriString.startsWith(prefix)) return true;
-            }
-            try {
-                for (android.content.UriPermission perm : getContentResolver().getPersistedUriPermissions()) {
-                    if (perm.isReadPermission() && uriString.startsWith(perm.getUri().toString())) {
-                        return true;
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-            return false;
+            return isAuthorizedDocumentUriInternal(uriString);
         }
 
         @JavascriptInterface
@@ -1810,6 +2967,31 @@ public class MainActivity extends BridgeActivity {
             final String fileName,
             final String mimeType
         ) {
+            saveMediaToPublicDownloadsWithMetaAsync(
+                requestId,
+                primaryUrl,
+                secondaryAudioUrl,
+                fileName,
+                mimeType,
+                "",
+                "",
+                "",
+                ""
+            );
+        }
+
+        @JavascriptInterface
+        public void saveMediaToPublicDownloadsWithMetaAsync(
+            final String requestId,
+            final String primaryUrl,
+            final String secondaryAudioUrl,
+            final String fileName,
+            final String mimeType,
+            final String title,
+            final String artist,
+            final String album,
+            final String artworkUrl
+        ) {
             if (!isAllowedDownloadMediaUrl(primaryUrl)) {
                 emitDownloadDone(requestId, false, 0L, "Download URL host not permitted.");
                 return;
@@ -1836,6 +3018,8 @@ public class MainActivity extends BridgeActivity {
                         downloadUrlToFile(primaryUrl, vTmp, requestId, 0L, 0L);
                         readyFile = vTmp;
                     }
+                    // Automatically embed cover artwork thumbnail & track metadata (MP3 ID3v2.3 APIC / M4A covr)
+                    tagDownloadedAudioFile(readyFile, fileName, mimeType, title, artist, album, artworkUrl);
                     long savedBytes = writeFileToPublicDownloads(readyFile, fileName, mimeType);
                     emitDownloadDone(requestId, true, savedBytes, "");
                 } catch (Exception ex) {

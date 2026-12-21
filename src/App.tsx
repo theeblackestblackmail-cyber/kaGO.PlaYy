@@ -930,7 +930,7 @@ export default function App() {
   }, []);
 
   const finalizeFolderTracks = useCallback(
-    async (importedTracks: Track[], failedFiles = 0) => {
+    async (importedTracks: Track[], failedFiles = 0, preferredRootFolder?: string) => {
       if (importedTracks.length === 0) {
         showTimedFolderStatus(
           'No audio files (.mp3, .flac, .wav, .m4a, .ogg) found in that folder.',
@@ -938,10 +938,13 @@ export default function App() {
         );
         return;
       }
-      const topFolder = importedTracks[0].folderPath || 'Picked Folder';
+      const rootCandidate =
+        preferredRootFolder?.trim() ||
+        (importedTracks[0].folderPath || 'Picked Folder').split('/').filter(Boolean)[0] ||
+        'Picked Folder';
       setLibraryFocusRequest({
         subTab: 'folders',
-        groupName: topFolder,
+        groupName: rootCandidate,
         nonce: Date.now(),
       });
       setActiveTab('library');
@@ -949,7 +952,7 @@ export default function App() {
       const skippedNote =
         failedFiles > 0 ? ` (${failedFiles} unreadable ${failedFiles === 1 ? 'file' : 'files'} skipped)` : '';
       showTimedFolderStatus(
-        `Imported ${importedTracks.length} ${importedTracks.length === 1 ? 'song' : 'songs'} from "${topFolder}"${skippedNote}.`
+        `Imported ${importedTracks.length} ${importedTracks.length === 1 ? 'song' : 'songs'} from "${rootCandidate}"${skippedNote}.`
       );
       if (!engine.currentTrack || !engine.isPlaying || engine.currentTrack.source === 'synth') {
         playTrack(importedTracks[0]);
@@ -971,6 +974,40 @@ export default function App() {
       await finalizeFolderTracks(imported.map((e) => e.track));
     },
     [finalizeFolderTracks, showTimedFolderStatus]
+  );
+
+  const handleImportTracksOnly = useCallback(async (tracksOnly: Track[]) => {
+    if (tracksOnly.length === 0) return;
+    await localDb.saveTracksBatch(tracksOnly);
+    setSavedTracks((prev) => mergeImportedTracks(prev, tracksOnly));
+  }, []);
+
+  const handleRemoveFolder = useCallback(
+    async (folderPathPrefix: string) => {
+      const clean = folderPathPrefix.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!clean) return;
+      const toRemove = savedTracks.filter((t) => {
+        const p = (t.folderPath || 'Imported Files')
+          .replace(/\\/g, '/')
+          .replace(/\/+/g, '/')
+          .replace(/^\/+|\/+$/g, '');
+        return p === clean || p.startsWith(`${clean}/`);
+      });
+      if (toRemove.length === 0) return;
+      const idSet = new Set(toRemove.map((t) => t.id));
+      const activeId = audioEngine.getSnapshot().currentTrack?.id;
+      if (activeId && idSet.has(activeId)) {
+        audioEngine.pause();
+      }
+      setSavedTracks((prev) => prev.filter((t) => !idSet.has(t.id)));
+      setQueue((prev) => prev.filter((t) => !idSet.has(t.id)));
+      await localDb.deleteTracksBatch(Array.from(idSet));
+      showTimedFolderStatus(
+        `Removed "${clean}" (${toRemove.length} ${toRemove.length === 1 ? 'song' : 'songs'}) from app library. Your phone files are untouched.`,
+        4200
+      );
+    },
+    [savedTracks, showTimedFolderStatus]
   );
 
   const handlePickFolderInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1003,10 +1040,17 @@ export default function App() {
       try {
         const result = await importFromNativeFolderPicker({
           onProgress: (p) => {
-            setFolderImportStatus(`Importing ${p.scanned} / ${p.found}: ${p.currentFile}`);
+            const subNote =
+              p.subfolderCount && p.subfolderCount > 0 ? ` across ${p.subfolderCount} subfolders` : '';
+            setFolderImportStatus(
+              `Scanning ${p.scanned} ${p.scanned === 1 ? 'song' : 'songs'}${subNote}: ${p.currentFile}`
+            );
+          },
+          onTracksBatchReady: async (batch) => {
+            await localDb.saveTracksBatch(batch);
+            setSavedTracks((prev) => mergeImportedTracks(prev, batch));
           },
           onTrackReady: async ({ track, file }) => {
-            // Persist each track + blob right away so File bytes can be garbage-collected on Android WebView
             await localDb.saveTrack(track, file);
             setSavedTracks((prev) => mergeImportedTracks(prev, [track]));
             setQueue((prev) => enqueueImportedOfflineTracks(prev, [track], LEGACY_SYNTH_STEM_IDS));
@@ -1017,13 +1061,13 @@ export default function App() {
           return;
         }
         if (result.error) {
-          showTimedFolderStatus(result.error, 4200);
+          showTimedFolderStatus(result.error, 4500);
           return;
         }
-        await finalizeFolderTracks(result.tracks, result.failedFiles);
+        await finalizeFolderTracks(result.tracks, result.failedFiles, result.rootFolder);
       } catch (err) {
         const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
-        showTimedFolderStatus(`Could not read the selected Android folder.${detail}`, 4200);
+        showTimedFolderStatus(`Could not read the selected Android folder.${detail}`, 4500);
       }
       return;
     }
@@ -1628,6 +1672,7 @@ export default function App() {
               })
             }
             onRemoveAppDownloads={(ids) => void handleRemoveAppDownloads(ids)}
+            onRemoveFolder={(folderPathPrefix) => void handleRemoveFolder(folderPathPrefix)}
           />
         )}
 
@@ -1690,6 +1735,7 @@ export default function App() {
         {activeTab === 'scanner' && (
           <FolderScannerView
             onImportTracks={handleImportTracks}
+            onImportTracksOnly={handleImportTracksOnly}
             onPickSong={() => songPickerRef.current?.click()}
             onBack={() => setActiveTab('settings')}
           />

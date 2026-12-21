@@ -5,12 +5,26 @@ export interface NativeFolderFileEntry {
   size: number;
   lastModified: number;
   folderPath: string;
+  durationSec?: number;
+}
+
+export interface NativeFolderBatchPayload {
+  requestId?: string;
+  rootFolder?: string;
+  treeUri?: string;
+  scanned?: number;
+  subfolderCount?: number;
+  files?: NativeFolderFileEntry[];
 }
 
 export interface NativeFolderPickResult {
   ok: boolean;
   cancelled: boolean;
   rootFolder: string;
+  treeUri?: string;
+  totalCount?: number;
+  streamedBatches?: boolean;
+  subfolderCount?: number;
   files: NativeFolderFileEntry[];
   error?: string;
 }
@@ -32,6 +46,10 @@ export interface NativeMediaBridgeApi {
   fetchUrlAsync?: (requestId: string, urlString: string) => void;
   fetchUrlPostAsync?: (requestId: string, urlString: string, jsonBody: string) => void;
   pickFolderNative?: (requestId: string) => void;
+  rescanFolderTreeAsync?: (requestId: string, treeUriString: string) => void;
+  getPersistedFolderTreesJson?: () => string;
+  getLocalMediaBaseUrl?: () => string;
+  getLocalArtworkBaseUrl?: () => string;
   readDocumentChunkBase64?: (uriString: string, offset: number, length: number) => string;
   triggerHaptic?: (style: string) => void;
   downloadMediaToCacheAsync?: (requestId: string, urlString: string) => void;
@@ -43,6 +61,17 @@ export interface NativeMediaBridgeApi {
     secondaryAudioUrl: string,
     fileName: string,
     mimeType: string
+  ) => void;
+  saveMediaToPublicDownloadsWithMetaAsync?: (
+    requestId: string,
+    primaryUrl: string,
+    secondaryAudioUrl: string,
+    fileName: string,
+    mimeType: string,
+    title: string,
+    artist: string,
+    album: string,
+    artworkUrl: string
   ) => void;
   startSpeechDictation?: (requestId: string) => void;
   stopSpeechDictation?: (discard: boolean) => void;
@@ -82,8 +111,63 @@ export function hasNativeFolderPicker(): boolean {
   return (
     typeof window !== 'undefined' &&
     typeof window.KaGoNative?.pickFolderNative === 'function' &&
-    typeof window.KaGoNative?.readDocumentChunkBase64 === 'function'
+    (typeof window.KaGoNative?.readDocumentChunkBase64 === 'function' ||
+      typeof window.KaGoNative?.getLocalMediaBaseUrl === 'function')
   );
+}
+
+export function hasNativeLocalMediaServer(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.KaGoNative?.getLocalMediaBaseUrl === 'function'
+  );
+}
+
+export function getNativeLocalMediaBaseUrl(): string {
+  if (!hasNativeLocalMediaServer()) return '';
+  try {
+    return (window.KaGoNative?.getLocalMediaBaseUrl?.() || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function getNativeLocalArtworkBaseUrl(): string {
+  if (typeof window === 'undefined' || typeof window.KaGoNative?.getLocalArtworkBaseUrl !== 'function') {
+    return '';
+  }
+  try {
+    return (window.KaGoNative.getLocalArtworkBaseUrl() || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function resolveNativeLocalStreamUrl(localUri?: string): string | null {
+  if (!localUri || !localUri.startsWith('content://')) return null;
+  const base = getNativeLocalMediaBaseUrl();
+  if (!base) return null;
+  return `${base}?uri=${encodeURIComponent(localUri)}`;
+}
+
+export function resolveNativeLocalArtworkUrl(localUri?: string): string | null {
+  if (!localUri || !localUri.startsWith('content://')) return null;
+  const base = getNativeLocalArtworkBaseUrl();
+  if (!base) return null;
+  return `${base}?uri=${encodeURIComponent(localUri)}`;
+}
+
+export function getPersistedNativeFolderTrees(): string[] {
+  if (typeof window === 'undefined' || typeof window.KaGoNative?.getPersistedFolderTreesJson !== 'function') {
+    return [];
+  }
+  try {
+    const raw = window.KaGoNative.getPersistedFolderTreesJson();
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed.filter((u): u is string => typeof u === 'string' && u.length > 0) : [];
+  } catch {
+    return [];
+  }
 }
 
 export function hasNativeMediaDownloadBridge(): boolean {
@@ -217,19 +301,46 @@ export function nativePostJson(
   );
 }
 
-export function pickNativeFolder(timeoutMs = 180000): Promise<NativeFolderPickResult | null> {
-  if (!hasNativeFolderPicker()) {
-    return Promise.resolve(null);
-  }
-
+function awaitNativeFolderScan(
+  trigger: (requestId: string) => void,
+  timeoutMs = 180000,
+  onBatch?: (payload: {
+    rootFolder: string;
+    treeUri: string;
+    scanned: number;
+    subfolderCount: number;
+    files: NativeFolderFileEntry[];
+  }) => void
+): Promise<NativeFolderPickResult | null> {
   const requestId = `folder-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
   return new Promise((resolve) => {
     let settled = false;
+    const collectedBatchFiles: NativeFolderFileEntry[] = [];
+    let batchStreamed = false;
 
     const cleanup = () => {
       window.removeEventListener('kago-native-folder', onFolderEvent);
+      window.removeEventListener('kago-native-folder-batch', onBatchEvent);
       window.clearTimeout(timer);
+    };
+
+    const onBatchEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<NativeFolderBatchPayload>)?.detail;
+      if (!detail || detail.requestId !== requestId || settled) return;
+      const chunk = Array.isArray(detail.files) ? detail.files : [];
+      batchStreamed = true;
+      if (onBatch) {
+        onBatch({
+          rootFolder: detail.rootFolder || 'Picked Folder',
+          treeUri: detail.treeUri || '',
+          scanned: detail.scanned || chunk.length,
+          subfolderCount: detail.subfolderCount || 0,
+          files: chunk,
+        });
+      } else {
+        collectedBatchFiles.push(...chunk);
+      }
     };
 
     const onFolderEvent = (ev: Event) => {
@@ -237,11 +348,18 @@ export function pickNativeFolder(timeoutMs = 180000): Promise<NativeFolderPickRe
       if (!detail || detail.requestId !== requestId || settled) return;
       settled = true;
       cleanup();
+      const finalFiles = Array.isArray(detail.files) ? detail.files : [];
+      const mergedFiles =
+        batchStreamed && !onBatch && finalFiles.length === 0 ? collectedBatchFiles : finalFiles;
       resolve({
         ok: Boolean(detail.ok),
         cancelled: Boolean(detail.cancelled),
         rootFolder: detail.rootFolder || 'Picked Folder',
-        files: Array.isArray(detail.files) ? detail.files : [],
+        treeUri: detail.treeUri || undefined,
+        totalCount: detail.totalCount ?? (batchStreamed ? collectedBatchFiles.length : finalFiles.length),
+        streamedBatches: Boolean(detail.streamedBatches || batchStreamed),
+        subfolderCount: detail.subfolderCount ?? 0,
+        files: mergedFiles,
         error: detail.error || undefined,
       });
     };
@@ -249,7 +367,7 @@ export function pickNativeFolder(timeoutMs = 180000): Promise<NativeFolderPickRe
     const timer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
-      window.removeEventListener('kago-native-folder', onFolderEvent);
+      cleanup();
       resolve({
         ok: false,
         cancelled: false,
@@ -259,9 +377,10 @@ export function pickNativeFolder(timeoutMs = 180000): Promise<NativeFolderPickRe
       });
     }, timeoutMs);
 
+    window.addEventListener('kago-native-folder-batch', onBatchEvent);
     window.addEventListener('kago-native-folder', onFolderEvent);
     try {
-      window.KaGoNative?.pickFolderNative?.(requestId);
+      trigger(requestId);
     } catch {
       if (!settled) {
         settled = true;
@@ -270,6 +389,47 @@ export function pickNativeFolder(timeoutMs = 180000): Promise<NativeFolderPickRe
       }
     }
   });
+}
+
+export function pickNativeFolder(
+  timeoutMs = 180000,
+  onBatch?: (payload: {
+    rootFolder: string;
+    treeUri: string;
+    scanned: number;
+    subfolderCount: number;
+    files: NativeFolderFileEntry[];
+  }) => void
+): Promise<NativeFolderPickResult | null> {
+  if (!hasNativeFolderPicker()) {
+    return Promise.resolve(null);
+  }
+  return awaitNativeFolderScan(
+    (requestId) => window.KaGoNative?.pickFolderNative?.(requestId),
+    timeoutMs,
+    onBatch
+  );
+}
+
+export function rescanNativeFolderTree(
+  treeUri: string,
+  timeoutMs = 180000,
+  onBatch?: (payload: {
+    rootFolder: string;
+    treeUri: string;
+    scanned: number;
+    subfolderCount: number;
+    files: NativeFolderFileEntry[];
+  }) => void
+): Promise<NativeFolderPickResult | null> {
+  if (typeof window === 'undefined' || typeof window.KaGoNative?.rescanFolderTreeAsync !== 'function' || !treeUri) {
+    return Promise.resolve(null);
+  }
+  return awaitNativeFolderScan(
+    (requestId) => window.KaGoNative?.rescanFolderTreeAsync?.(requestId, treeUri),
+    timeoutMs,
+    onBatch
+  );
 }
 
 export function readNativeDocumentBytes(uri: string, expectedSize = 0): Uint8Array | null {
@@ -477,6 +637,10 @@ export function saveNativeMediaToPublicDownloads(params: {
   secondaryAudioUrl?: string;
   fileName: string;
   mimeType: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  artworkUrl?: string;
   onProgress?: (loadedBytes: number, totalBytes: number) => void;
   timeoutMs?: number;
 }): Promise<{ ok: boolean; totalBytes: number; error?: string }> {
@@ -541,13 +705,28 @@ export function saveNativeMediaToPublicDownloads(params: {
     window.addEventListener('kago-native-dl-progress', onProgressEvent);
     window.addEventListener('kago-native-dl-done', onDoneEvent);
     try {
-      window.KaGoNative?.saveMediaToPublicDownloadsAsync?.(
-        requestId,
-        params.primaryUrl,
-        params.secondaryAudioUrl || '',
-        params.fileName,
-        params.mimeType
-      );
+      const bridge = window.KaGoNative;
+      if (typeof bridge?.saveMediaToPublicDownloadsWithMetaAsync === 'function') {
+        bridge.saveMediaToPublicDownloadsWithMetaAsync(
+          requestId,
+          params.primaryUrl,
+          params.secondaryAudioUrl || '',
+          params.fileName,
+          params.mimeType,
+          params.title || '',
+          params.artist || '',
+          params.album || '',
+          params.artworkUrl || ''
+        );
+      } else {
+        bridge?.saveMediaToPublicDownloadsAsync?.(
+          requestId,
+          params.primaryUrl,
+          params.secondaryAudioUrl || '',
+          params.fileName,
+          params.mimeType
+        );
+      }
     } catch {
       if (!settled) {
         settled = true;

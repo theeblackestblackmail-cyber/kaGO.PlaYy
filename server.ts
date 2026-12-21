@@ -467,6 +467,113 @@ function isAllowedProxyHost(hostname: string): boolean {
   );
 }
 
+function isAllowedArtworkHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower === '[::1]' ||
+    lower.startsWith('10.') ||
+    lower.startsWith('192.168.') ||
+    lower.startsWith('169.254.') ||
+    lower.startsWith('fe80:') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)
+  ) {
+    return false;
+  }
+  const allowedSuffixes = [
+    'i.ytimg.com',
+    'img.youtube.com',
+    'yt3.ggpht.com',
+    'lh3.googleusercontent.com',
+    'sndcdn.com',
+    'mzstatic.com',
+    'audius.co',
+    'audius.org',
+    'audiusrules.com',
+  ];
+  return allowedSuffixes.some(
+    (host) => lower === host || lower.endsWith(`.${host}`)
+  );
+}
+
+function detectImageExtensionFromBytes(buf: Buffer): 'jpg' | 'png' | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  return null;
+}
+
+async function downloadArtworkToTempFile(
+  rawArtworkUrl: string,
+  youtubeId: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const candidates: string[] = [];
+  const trimmed = (rawArtworkUrl || '').trim();
+  if (trimmed.startsWith('https://')) {
+    candidates.push(trimmed);
+  }
+  if (youtubeId && /^[a-zA-Z0-9_-]{6,20}$/.test(youtubeId)) {
+    const ytThumb = `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`;
+    if (!candidates.includes(ytThumb)) {
+      candidates.push(ytThumb);
+    }
+  }
+
+  for (const urlStr of candidates) {
+    try {
+      const parsed = new URL(urlStr);
+      if (parsed.protocol !== 'https:' || !isAllowedArtworkHost(parsed.hostname)) {
+        continue;
+      }
+      const timeoutSig = AbortSignal.timeout(5500);
+      const combinedSig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
+      const resp = await fetch(parsed.toString(), {
+        redirect: 'manual',
+        signal: combinedSig,
+        headers: {
+          Accept: 'image/jpeg,image/png,image/*;q=0.8',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      });
+      if (!resp.ok) continue;
+      const contentLen = Number(resp.headers.get('content-length') || 0);
+      if (contentLen > 2 * 1024 * 1024) continue;
+      const arrBuf = await resp.arrayBuffer();
+      const buf = Buffer.from(arrBuf);
+      if (buf.length < 256 || buf.length > 2 * 1024 * 1024) continue;
+      const ext = detectImageExtensionFromBytes(buf);
+      if (!ext) continue;
+      const artPath = path.join(
+        os.tmpdir(),
+        `kago-art-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${ext}`
+      );
+      await fs.writeFile(artPath, buf);
+      return artPath;
+    } catch {
+      // Try next thumbnail candidate
+    }
+  }
+  return null;
+}
+
 interface ServerDirectMedia {
   audioUrl?: string;
   audioExt: 'm4a' | 'webm' | 'mp3';
@@ -530,7 +637,8 @@ async function getSoundCloudClientId(): Promise<string | null> {
 async function resolveFallbackAudioMirror(
   title: string,
   artist: string,
-  expectedDurationSec: number
+  expectedDurationSec: number,
+  preferredExt: 'mp3' | 'm4a' = 'mp3'
 ): Promise<{ url: string; provider: 'audius' | 'soundcloud' } | null> {
   const cleanTitle = (title || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
   const cleanArtist = (artist || '').replace(/\s*-\s*Topic$/i, '').trim();
@@ -539,7 +647,7 @@ async function resolveFallbackAudioMirror(
 
   // 1. Verified full-length match on Audius (progressive MP3/HLS, no 30s previews)
   try {
-    const audiusUrl = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&limit=10`;
+    const audiusUrl = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&limit=12`;
     const audiusRes = await fetch(audiusUrl, {
       signal: AbortSignal.timeout(5500),
       headers: { Accept: 'application/json' },
@@ -569,13 +677,13 @@ async function resolveFallbackAudioMirror(
     // Fall through to SoundCloud
   }
 
-  // 2. Verified full-length match on SoundCloud (strictly excluding 30s SNIP previews, DRM/encrypted HLS, & remixes)
+  // 2. Verified full-length match on SoundCloud (strictly excluding 30s SNIP previews, DRM/encrypted HLS, & remixes/edits)
   try {
     const clientId = await getSoundCloudClientId();
     if (clientId) {
       const scSearchUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
         query
-      )}&client_id=${encodeURIComponent(clientId)}&limit=15`;
+      )}&client_id=${encodeURIComponent(clientId)}&limit=25`;
       const scRes = await fetch(scSearchUrl, {
         signal: AbortSignal.timeout(6000),
         headers: {
@@ -612,26 +720,46 @@ async function resolveFallbackAudioMirror(
         const scCandidates: ScCandidate[] = [];
 
         for (const item of scJson.collection || []) {
-          if (!item.title || item.streamable === false || item.policy === 'SNIP') continue;
-          const durSec = Math.round((item.duration || 0) / 1000);
+          if (
+            !item.title ||
+            item.streamable === false ||
+            item.policy === 'SNIP' ||
+            item.policy === 'BLOCK'
+          ) {
+            continue;
+          }
+          const rawDurMs = item.duration || 0;
+          const fullDurMs = item.full_duration || 0;
+          if (fullDurMs > 0 && rawDurMs > 0 && rawDurMs < fullDurMs * 0.9) continue;
+          const durSec = Math.round(rawDurMs / 1000);
           if (durSec < 45) continue;
-          const transcodings = (item.media?.transcodings || []).filter(
-            (t) =>
-              Boolean(t.url) &&
-              !t.snipped &&
-              (t.format?.protocol === 'progressive' || t.format?.protocol === 'hls')
-          );
+          const transcodings = (item.media?.transcodings || []).filter((t) => {
+            if (!t.url || t.snipped) return false;
+            const proto = (t.format?.protocol || '').toLowerCase();
+            if (proto.includes('encrypted')) return false;
+            return proto === 'progressive' || proto === 'hls';
+          });
           if (transcodings.length === 0) continue;
 
-          // Rank progressive MP3 > HLS MP3 > HLS MP4/AAC
           const sortedTrans = [...transcodings].sort((a, b) => {
             const rank = (t: (typeof transcodings)[number]) => {
-              const proto = t.format?.protocol || '';
-              const mime = t.format?.mime_type || '';
-              if (proto === 'progressive' && mime.includes('mpeg')) return 0;
-              if (proto === 'progressive') return 1;
-              if (proto === 'hls' && mime.includes('mpeg') && !mime.includes('mpegurl')) return 2;
-              if (proto === 'hls' && mime.includes('mp4')) return 3;
+              const proto = (t.format?.protocol || '').toLowerCase();
+              const mime = (t.format?.mime_type || '').toLowerCase();
+              const isProg = proto === 'progressive';
+              const isHls = proto === 'hls';
+              const isMpeg = mime.includes('mpeg') && !mime.includes('mpegurl');
+              const isMp4 = mime.includes('mp4');
+              if (preferredExt === 'm4a') {
+                if (isProg && isMp4) return 0;
+                if (isHls && isMp4) return 1;
+                if (isProg && isMpeg) return 2;
+                if (isHls && isMpeg) return 3;
+                return 4;
+              }
+              if (isProg && isMpeg) return 0;
+              if (isHls && isMpeg) return 1;
+              if (isProg) return 2;
+              if (isHls && isMp4) return 3;
               return 4;
             };
             return rank(a) - rank(b);
@@ -1407,6 +1535,215 @@ async function startServer() {
     }
   });
 
+  app.post('/api/ai/identify', express.json({ limit: '6mb' }), async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      audioBase64?: unknown;
+      audioMimeType?: unknown;
+      transcript?: unknown;
+    };
+
+    const rawAudio = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const rawMime = typeof body.audioMimeType === 'string' ? body.audioMimeType : 'audio/webm';
+    const rawTranscript = typeof body.transcript === 'string' ? body.transcript.trim().slice(0, 600) : '';
+
+    if (!rawAudio && !rawTranscript) {
+      return res.status(400).json({ error: 'Please record a short audio clip to identify the song.' });
+    }
+
+    let cleanAudioBase64 = '';
+    let audioMimeType = '';
+    if (rawAudio) {
+      if (!isAllowedAudioMimeType(rawMime)) {
+        return res.status(400).json({ error: 'Unsupported audio recording format.' });
+      }
+      const stripped = rawAudio.replace(/^data:audio\/[a-zA-Z0-9.+_-]+;base64,/, '');
+      if (!/^[A-Za-z0-9+/=]+$/.test(stripped)) {
+        return res.status(400).json({ error: 'Invalid base64 audio payload.' });
+      }
+      const decodedBytes = Buffer.from(stripped, 'base64').byteLength;
+      if (decodedBytes === 0 || decodedBytes > 4.5 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Audio clip must be between 1 byte and 4.5 MB.' });
+      }
+      cleanAudioBase64 = stripped;
+      audioMimeType = normalizeAudioMimeType(rawMime);
+    }
+
+    // 1. Optional exact acoustic fingerprinting via AudD when AUDD_API_KEY is configured
+    const auddKey = (process.env.AUDD_API_KEY || '').trim();
+    if (auddKey && cleanAudioBase64) {
+      try {
+        const audioBuf = Buffer.from(cleanAudioBase64, 'base64');
+        const ext = audioMimeType.includes('mp4')
+          ? 'm4a'
+          : audioMimeType.includes('ogg')
+            ? 'ogg'
+            : audioMimeType.includes('wav')
+              ? 'wav'
+              : audioMimeType.includes('mpeg')
+                ? 'mp3'
+                : 'webm';
+        const form = new FormData();
+        form.append('api_token', auddKey);
+        form.append('return', 'apple_music,spotify');
+        form.append('file', new Blob([audioBuf], { type: audioMimeType }), `clip.${ext}`);
+        const auddResp = await fetch('https://api.audd.io/', {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(10000),
+        });
+        if (auddResp.ok) {
+          const auddJson = (await auddResp.json()) as {
+            status?: string;
+            result?: {
+              artist?: string;
+              title?: string;
+              album?: string;
+              release_date?: string;
+            } | null;
+          };
+          if (auddJson.status === 'success' && auddJson.result?.title) {
+            return res.json({
+              identified: true,
+              engine: 'fingerprint',
+              candidates: [
+                {
+                  title: auddJson.result.title,
+                  artist: auddJson.result.artist || 'Unknown Artist',
+                  album: auddJson.result.album || '',
+                  year: (auddJson.result.release_date || '').slice(0, 4),
+                  confidence: 'high',
+                  reason: 'Exact acoustic fingerprint match.',
+                },
+              ],
+            });
+          }
+        }
+      } catch {
+        // Fall through to Gemini audio recognition
+      }
+    }
+
+    // 2. Gemini Interactions API multimodal audio recognition (gemini-helium, store: false)
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: 'Song identification requires GEMINI_API_KEY (or AUDD_API_KEY) on the server.',
+      });
+    }
+
+    try {
+      const schema = {
+        type: 'object',
+        properties: {
+          identified: { type: 'boolean' },
+          heardLyrics: { type: 'string' },
+          candidates: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                artist: { type: 'string' },
+                album: { type: 'string' },
+                year: { type: 'string' },
+                confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+                reason: { type: 'string' },
+              },
+              required: ['title', 'artist', 'confidence', 'reason'],
+            },
+          },
+        },
+        required: ['identified', 'candidates'],
+      };
+
+      const inputBlocks: Array<
+        | { type: 'audio'; mime_type: string; data: string }
+        | { type: 'text'; text: string }
+      > = [];
+      if (cleanAudioBase64) {
+        inputBlocks.push({
+          type: 'audio',
+          mime_type: audioMimeType,
+          data: cleanAudioBase64,
+        });
+      }
+      inputBlocks.push({
+        type: 'text',
+        text: rawTranscript
+          ? `Identify the exact song playing or being sung/hummed. Additional lyric clue captured: "${rawTranscript}". Return up to 3 best real candidates. If the audio is silent, pure noise, or unrecognizable, set identified=false and candidates=[]. Never invent fake songs.`
+          : 'Listen carefully to the song playing, sung, or hummed in this recording (lyrics, vocal timbre, melody, chord progression, beat). Identify the exact song title and artist and return up to 3 best real candidates. Include any heard lyrics in heardLyrics. If the audio is silent, pure noise, or unrecognizable, set identified=false and candidates=[]. Never invent fake songs.',
+      });
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'You are an expert Shazam-style music identification engine inside kaGO.PIaY. Be accurate and honest: only identify real released songs when the melody, beat, voice, or lyrics match clearly.',
+        input: inputBlocks,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        } as never,
+      });
+
+      const textOut = (interaction.output_text || '').trim();
+      let parsed: {
+        identified?: boolean;
+        heardLyrics?: string;
+        candidates?: Array<{
+          title?: string;
+          artist?: string;
+          album?: string;
+          year?: string;
+          confidence?: 'high' | 'medium' | 'low';
+          reason?: string;
+        }>;
+      } = {};
+      try {
+        parsed = JSON.parse(textOut);
+      } catch {
+        const match = textOut.match(/\{[\s\S]*\}/);
+        if (match) parsed = JSON.parse(match[0]);
+      }
+
+      const cleanCandidates = (Array.isArray(parsed.candidates) ? parsed.candidates : [])
+        .filter((c) => c && typeof c.title === 'string' && c.title.trim())
+        .slice(0, 3)
+        .map((c) => ({
+          title: c.title!.trim().slice(0, 120),
+          artist: (c.artist || 'Unknown Artist').trim().slice(0, 120),
+          album: (c.album || '').trim().slice(0, 120),
+          year: (c.year || '').trim().slice(0, 10),
+          confidence:
+            c.confidence === 'high' || c.confidence === 'medium' || c.confidence === 'low'
+              ? c.confidence
+              : 'low',
+          reason: (c.reason || 'Matched from audio clip.').trim().slice(0, 220),
+        }));
+
+      return res.json({
+        identified: Boolean(parsed.identified && cleanCandidates.length > 0),
+        engine: 'gemini-audio',
+        heardLyrics: typeof parsed.heardLyrics === 'string' ? parsed.heardLyrics.trim().slice(0, 240) : '',
+        candidates: cleanCandidates,
+      });
+    } catch (err) {
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 502;
+      if (status === 429) {
+        return res.status(429).json({
+          error: 'Song identification rate limit reached. Please wait a moment and try again.',
+        });
+      }
+      return res.status(502).json({
+        error: 'Could not identify the song right now. Try moving closer to the speaker or adding a lyric clue.',
+      });
+    }
+  });
+
   app.use(express.json());
 
   app.get('/api/health', (_req, res) => {
@@ -1817,6 +2154,7 @@ async function startServer() {
     const title = cleanMeta(req.query.title, 'Track');
     const artist = cleanMeta(req.query.artist, 'Unknown Artist');
     const album = cleanMeta(req.query.album, 'kaGO.PIaY');
+    const rawArtworkUrl = String(req.query.artworkUrl || '').trim();
 
     if (!option) {
       return res.status(400).json({ error: 'Unsupported download format.' });
@@ -1854,8 +2192,18 @@ async function startServer() {
       os.tmpdir(),
       `kago-dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${option.ext}`
     );
+    let tmpArtworkFile: string | null = null;
 
     const cleanupTempFile = async () => {
+      await fs.unlink(tmpOutFile).catch(() => {});
+      if (tmpArtworkFile) {
+        const p = tmpArtworkFile;
+        tmpArtworkFile = null;
+        await fs.unlink(p).catch(() => {});
+      }
+    };
+
+    const cleanupOutputOnly = async () => {
       await fs.unlink(tmpOutFile).catch(() => {});
     };
 
@@ -1876,10 +2224,24 @@ async function startServer() {
       inputUrl: string,
       isYouTube: boolean,
       userAgent: string | undefined,
-      canCopyM4a: boolean
+      canCopyM4a: boolean,
+      artworkPath: string | null
     ): string[] => {
       const inputFlags = buildInputFlags(inputUrl, isYouTube, userAgent);
+      const artInputs = artworkPath ? ['-i', artworkPath] : [];
       if (option.id === 'm4a-128') {
+        const mapArgs = artworkPath
+          ? [
+              '-map',
+              '0:a:0',
+              '-map',
+              '1:v:0',
+              '-c:v',
+              'mjpeg',
+              '-disposition:v:0',
+              'attached_pic',
+            ]
+          : ['-vn'];
         return [
           '-y',
           '-hide_banner',
@@ -1888,7 +2250,8 @@ async function startServer() {
           ...inputFlags,
           '-i',
           inputUrl,
-          '-vn',
+          ...artInputs,
+          ...mapArgs,
           ...(canCopyM4a ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k']),
           '-metadata',
           `title=${title}`,
@@ -1902,6 +2265,22 @@ async function startServer() {
         ];
       }
       const bitrateArg = `${option.estimatedBitrateKbps}k`;
+      const mp3MapArgs = artworkPath
+        ? [
+            '-map',
+            '0:a:0',
+            '-map',
+            '1:v:0',
+            '-c:v',
+            'mjpeg',
+            '-disposition:v:0',
+            'attached_pic',
+            '-metadata:s:v',
+            'title=Album cover',
+            '-metadata:s:v',
+            'comment=Cover (front)',
+          ]
+        : ['-vn'];
       return [
         '-y',
         '-hide_banner',
@@ -1910,7 +2289,8 @@ async function startServer() {
         ...inputFlags,
         '-i',
         inputUrl,
-        '-vn',
+        ...artInputs,
+        ...mp3MapArgs,
         '-c:a',
         'libmp3lame',
         '-b:a',
@@ -1932,6 +2312,14 @@ async function startServer() {
     try {
       let resolved: ServerDirectMedia | null = null;
       let ytBotBlocked = false;
+      const preferredExt: 'mp3' | 'm4a' = option.ext === 'mp3' ? 'mp3' : 'm4a';
+
+      // Fetch artwork concurrently with stream resolution for music downloads
+      const artworkPromise =
+        option.category === 'music'
+          ? downloadArtworkToTempFile(rawArtworkUrl, youtubeId, abortController.signal)
+          : Promise.resolve(null);
+
       if (youtubeId) {
         const ytResult = await resolveYouTubeDirectMedia(youtubeId);
         resolved = ytResult.media;
@@ -1944,7 +2332,12 @@ async function startServer() {
 
       // When YouTube blocks datacenter server IPs for music downloads, look up a verified full-length audio mirror
       if (!sourceAudioUrl && option.category === 'music') {
-        const mirror = await resolveFallbackAudioMirror(title, artist, requestedDuration);
+        const mirror = await resolveFallbackAudioMirror(
+          title,
+          artist,
+          requestedDuration,
+          preferredExt
+        );
         if (mirror?.url) {
           sourceAudioUrl = mirror.url;
           usingYouTubeMedia = false;
@@ -1952,7 +2345,10 @@ async function startServer() {
         }
       }
 
+      tmpArtworkFile = await artworkPromise;
+
       if (!sourceAudioUrl) {
+        await cleanupTempFile();
         if (option.category === 'video' && ytBotBlocked) {
           return res.status(502).json({
             error:
@@ -1963,7 +2359,7 @@ async function startServer() {
         if (ytBotBlocked) {
           return res.status(502).json({
             error:
-              'This song could not be fetched from the cloud server and no full-length audio mirror matched.',
+              'No verified full-length copy of this song matched right now (only DRM-protected streams or remixes/edits were found).',
             code: 'YT_BOT_BLOCKED',
           });
         }
@@ -1974,7 +2370,13 @@ async function startServer() {
         const canCopyM4a = Boolean(usingYouTubeMedia && resolved?.audioExt === 'm4a');
         try {
           await runFfmpegToFile(
-            buildMusicFfmpegArgs(sourceAudioUrl, usingYouTubeMedia, resolved?.userAgent, canCopyM4a),
+            buildMusicFfmpegArgs(
+              sourceAudioUrl,
+              usingYouTubeMedia,
+              resolved?.userAgent,
+              canCopyM4a,
+              tmpArtworkFile
+            ),
             abortController.signal
           );
         } catch (firstErr) {
@@ -1982,20 +2384,61 @@ async function startServer() {
             await cleanupTempFile();
             return;
           }
-          // If direct YouTube audio URL failed (e.g. 403/410), clear stale cache and retry with verified audio mirror
-          if (youtubeId) ytDirectCache.delete(youtubeId);
-          if (usingYouTubeMedia && !usedMirrorAlready) {
-            await cleanupTempFile();
-            const mirror = await resolveFallbackAudioMirror(title, artist, requestedDuration);
-            if (!mirror?.url) {
+          // If artwork muxing failed on an unusual image/source, retry once without cover art before falling back
+          if (tmpArtworkFile) {
+            await cleanupOutputOnly();
+            try {
+              await runFfmpegToFile(
+                buildMusicFfmpegArgs(
+                  sourceAudioUrl,
+                  usingYouTubeMedia,
+                  resolved?.userAgent,
+                  canCopyM4a,
+                  null
+                ),
+                abortController.signal
+              );
+            } catch {
+              // Fall through to mirror retry below
+              await cleanupOutputOnly();
+              if (youtubeId) ytDirectCache.delete(youtubeId);
+              if (usingYouTubeMedia && !usedMirrorAlready) {
+                const mirror = await resolveFallbackAudioMirror(
+                  title,
+                  artist,
+                  requestedDuration,
+                  preferredExt
+                );
+                if (!mirror?.url) throw firstErr;
+                await runFfmpegToFile(
+                  buildMusicFfmpegArgs(mirror.url, false, undefined, false, tmpArtworkFile),
+                  abortController.signal
+                );
+              } else {
+                throw firstErr;
+              }
+            }
+          } else {
+            // If direct YouTube audio URL failed (e.g. 403/410), clear stale cache and retry with verified audio mirror
+            if (youtubeId) ytDirectCache.delete(youtubeId);
+            if (usingYouTubeMedia && !usedMirrorAlready) {
+              await cleanupOutputOnly();
+              const mirror = await resolveFallbackAudioMirror(
+                title,
+                artist,
+                requestedDuration,
+                preferredExt
+              );
+              if (!mirror?.url) {
+                throw firstErr;
+              }
+              await runFfmpegToFile(
+                buildMusicFfmpegArgs(mirror.url, false, undefined, false, null),
+                abortController.signal
+              );
+            } else {
               throw firstErr;
             }
-            await runFfmpegToFile(
-              buildMusicFfmpegArgs(mirror.url, false, undefined, false),
-              abortController.signal
-            );
-          } else {
-            throw firstErr;
           }
         }
       } else {

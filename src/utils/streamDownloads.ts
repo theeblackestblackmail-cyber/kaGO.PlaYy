@@ -266,38 +266,92 @@ const MIRROR_STOP_WORDS = new Set([
   'expanded',
   'edition',
   'radio',
-  'edit',
   'full',
   'original',
   'mono',
   'stereo',
-  'hd',
 ]);
 
 const MIRROR_VARIANT_TOKENS = [
   'remix',
+  'edit',
+  'bootleg',
+  'flip',
+  'rework',
+  'vip',
+  'mashup',
+  'mash up',
   'cover',
   'karaoke',
   'instrumental',
   'parody',
   'slowed',
   'reverb',
+  'reverbed',
   'nightcore',
   'sped up',
+  'speed up',
   '8d',
-  'mashup',
   'tribute',
   'teaser',
   'snippet',
   'ringtone',
+  'amapiano',
+  'vinahouse',
+  'house',
+  'drill',
+  'dubstep',
+  'dub',
+  'club',
+  'tiktok',
+  'intense',
+  'loop',
+  'cut',
+  'clip',
+  'preview',
+  'sample',
+  'remake',
+  'acoustic',
+  'live',
+  'demo',
+  'unreleased',
+  'acapella',
+  'a cappella',
+  'bass boosted',
+  'mix',
 ];
 
-function extractSignificantTokens(input: string): string[] {
+const MIRROR_VARIANT_REGEXES = MIRROR_VARIANT_TOKENS.map((variant) => ({
+  variant,
+  regex: new RegExp(`\\b${variant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')}\\b`, 'i'),
+}));
+
+function stripBenignEditPhrases(input: string): string {
   return (input || '')
+    .replace(/\bradio\s+edit\b/gi, ' ')
+    .replace(/\bclean\s+edit\b/gi, ' ')
+    .replace(/\bexplicit\s+edit\b/gi, ' ')
+    .replace(/\balbum\s+edit\b/gi, ' ')
+    .replace(/\bvideo\s+edit\b/gi, ' ');
+}
+
+function extractSignificantTokens(input: string): string[] {
+  return stripBenignEditPhrases(input)
     .toLowerCase()
     .replace(/['’]/g, '')
     .split(/[^a-z0-9]+/)
     .filter((w) => w.length >= 2 && !MIRROR_STOP_WORDS.has(w));
+}
+
+export function resolveTrackArtworkUrl(track: Track): string {
+  const raw = (track.artworkUrl || '').trim();
+  if (raw.startsWith('https://')) {
+    return raw;
+  }
+  if (track.youtubeId && /^[a-zA-Z0-9_-]{6,20}$/.test(track.youtubeId)) {
+    return `https://i.ytimg.com/vi/${track.youtubeId}/hqdefault.jpg`;
+  }
+  return '';
 }
 
 export function rankVerifiedAudioMirrorCandidates(
@@ -310,7 +364,7 @@ export function rankVerifiedAudioMirrorCandidates(
   const artistTokens = extractSignificantTokens(targetArtist);
   if (titleTokens.length === 0) return [];
 
-  const targetLower = `${targetTitle} ${targetArtist}`.toLowerCase();
+  const targetLower = stripBenignEditPhrases(`${targetTitle} ${targetArtist}`).toLowerCase();
   const safeExpectedDur =
     expectedDurationSec && Number.isFinite(expectedDurationSec) && expectedDurationSec >= 45
       ? expectedDurationSec
@@ -320,25 +374,30 @@ export function rankVerifiedAudioMirrorCandidates(
 
   for (const cand of candidates) {
     if (!cand.streamUrl || !cand.title) continue;
-    if (!Number.isFinite(cand.durationSec) || cand.durationSec < 45) continue;
+    if (!Number.isFinite(cand.durationSec)) continue;
 
     if (safeExpectedDur > 0) {
-      const tolerance = Math.max(30, Math.round(safeExpectedDur * 0.35));
+      if (cand.durationSec < 45) continue;
+      // Strict ±12% tolerance (minimum 12s) so 60s edits/clips can never impersonate full songs
+      const tolerance = Math.max(12, Math.round(safeExpectedDur * 0.12));
       if (Math.abs(cand.durationSec - safeExpectedDur) > tolerance) {
         continue;
       }
+    } else if (cand.durationSec < 90) {
+      // Without a known expected duration, reject short clips/edits under 90s
+      continue;
     }
 
-    const candLower = `${cand.title} ${cand.artist}`.toLowerCase();
-    // Skip remixes / covers / instrumentals / parodies / slowed versions unless explicitly requested
-    const blockedVariant = MIRROR_VARIANT_TOKENS.some(
-      (variant) => candLower.includes(variant) && !targetLower.includes(variant)
+    const candLower = stripBenignEditPhrases(`${cand.title} ${cand.artist}`).toLowerCase();
+    // Skip remixes / edits / bootlegs / flips / covers / instrumentals / slowed / genre flips unless requested
+    const blockedVariant = MIRROR_VARIANT_REGEXES.some(
+      ({ regex }) => regex.test(candLower) && !regex.test(targetLower)
     );
     if (blockedVariant) continue;
 
     const candTokens = new Set(extractSignificantTokens(`${cand.title} ${cand.artist}`));
     const matchedTitleCount = titleTokens.filter((t) => candTokens.has(t)).length;
-    const minRequiredTitleMatches = titleTokens.length <= 2 ? titleTokens.length : Math.ceil(titleTokens.length * 0.6);
+    const minRequiredTitleMatches = titleTokens.length <= 2 ? titleTokens.length : Math.ceil(titleTokens.length * 0.65);
     if (matchedTitleCount < minRequiredTitleMatches) continue;
 
     const matchedArtistCount = artistTokens.filter((t) => candTokens.has(t)).length;
@@ -350,7 +409,7 @@ export function rankVerifiedAudioMirrorCandidates(
     if (cand.provider === 'audius') score += 8;
     if (safeExpectedDur > 0) {
       const diff = Math.abs(cand.durationSec - safeExpectedDur);
-      score += Math.max(0, 25 - diff);
+      score += Math.max(0, 30 - diff * 1.5);
     }
 
     ranked.push({ candidate: cand, score });
@@ -558,6 +617,7 @@ export async function resolveTrackDirectMediaNative(
 export interface SoundCloudRawCollectionItem {
   title?: string;
   duration?: number;
+  full_duration?: number;
   policy?: string;
   streamable?: boolean;
   track_authorization?: string;
@@ -578,14 +638,28 @@ export interface ParsedSoundCloudCandidate extends AudioMirrorCandidate {
 }
 
 export function parseSoundCloudMirrorCandidates(
-  collection: SoundCloudRawCollectionItem[] | undefined | null
+  collection: SoundCloudRawCollectionItem[] | undefined | null,
+  preferredExt: 'mp3' | 'm4a' = 'mp3'
 ): ParsedSoundCloudCandidate[] {
   if (!Array.isArray(collection)) return [];
   const results: ParsedSoundCloudCandidate[] = [];
 
   for (const item of collection) {
-    if (!item?.title || item.streamable === false || item.policy === 'SNIP') continue;
-    const durSec = Math.round((item.duration || 0) / 1000);
+    if (
+      !item?.title ||
+      item.streamable === false ||
+      item.policy === 'SNIP' ||
+      item.policy === 'BLOCK'
+    ) {
+      continue;
+    }
+    const rawDurMs = item.duration || 0;
+    const fullDurMs = item.full_duration || 0;
+    // Reject snipped/partial uploads where playable duration is noticeably shorter than full_duration
+    if (fullDurMs > 0 && rawDurMs > 0 && rawDurMs < fullDurMs * 0.9) {
+      continue;
+    }
+    const durSec = Math.round(rawDurMs / 1000);
     if (durSec < 45) continue;
 
     const validTrans = (item.media?.transcodings || []).filter((t) => {
@@ -596,15 +670,27 @@ export function parseSoundCloudMirrorCandidates(
     });
     if (validTrans.length === 0) continue;
 
-    // Prefer progressive MP3 > progressive other > HLS AAC/MP4 (pure byte concat) > HLS MP3
     const sorted = [...validTrans].sort((a, b) => {
       const rank = (t: (typeof validTrans)[number]) => {
         const proto = (t.format?.protocol || '').toLowerCase();
         const mime = (t.format?.mime_type || '').toLowerCase();
-        if (proto === 'progressive' && mime.includes('mpeg')) return 0;
-        if (proto === 'progressive') return 1;
-        if (proto === 'hls' && mime.includes('mp4')) return 2;
-        if (proto === 'hls' && mime.includes('mpeg') && !mime.includes('mpegurl')) return 3;
+        const isProg = proto === 'progressive';
+        const isHls = proto === 'hls';
+        const isMpeg = mime.includes('mpeg') && !mime.includes('mpegurl');
+        const isMp4 = mime.includes('mp4');
+
+        if (preferredExt === 'm4a') {
+          if (isProg && isMp4) return 0;
+          if (isHls && isMp4) return 1;
+          if (isProg && isMpeg) return 2;
+          if (isHls && isMpeg) return 3;
+          return 4;
+        }
+        // preferredExt === 'mp3': strictly prefer real MP3 streams before falling back to M4A/AAC
+        if (isProg && isMpeg) return 0;
+        if (isHls && isMpeg) return 1;
+        if (isProg) return 2;
+        if (isHls && isMp4) return 3;
         return 4;
       };
       return rank(a) - rank(b);
@@ -666,7 +752,8 @@ async function getNativeSoundCloudClientId(): Promise<string | null> {
 }
 
 async function resolveNativeSoundCloudMirror(
-  track: Track
+  track: Track,
+  preferredExt: 'mp3' | 'm4a' = 'mp3'
 ): Promise<{ audioUrl: string; audioExt: 'm4a' | 'mp3'; isHls: boolean } | null> {
   if (!hasNativeHttpBridge()) return null;
   const cleanTitle = (track.title || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -682,15 +769,17 @@ async function resolveNativeSoundCloudMirror(
     searchQueries.push(`${cleanTitle} ${cleanArtist} audio`);
   }
 
+  let fallbackNonPreferred: { audioUrl: string; audioExt: 'm4a' | 'mp3'; isHls: boolean } | null = null;
+
   for (const query of searchQueries) {
     try {
       const searchUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
         query
-      )}&client_id=${encodeURIComponent(clientId)}&limit=20`;
+      )}&client_id=${encodeURIComponent(clientId)}&limit=25`;
       const scRes = await nativeFetchText(searchUrl, 8500);
       if (!scRes?.ok || !scRes.text) continue;
       const scJson = JSON.parse(scRes.text) as { collection?: SoundCloudRawCollectionItem[] };
-      const parsedCandidates = parseSoundCloudMirrorCandidates(scJson.collection);
+      const parsedCandidates = parseSoundCloudMirrorCandidates(scJson.collection, preferredExt);
       const ranked = rankVerifiedAudioMirrorCandidates(
         parsedCandidates,
         cleanTitle || track.title,
@@ -699,7 +788,7 @@ async function resolveNativeSoundCloudMirror(
       ) as ParsedSoundCloudCandidate[];
 
       for (const candidate of ranked.slice(0, 6)) {
-        for (const trans of candidate.transcodings.slice(0, 3)) {
+        for (const trans of candidate.transcodings.slice(0, 4)) {
           try {
             const qs = new URLSearchParams({ client_id: clientId });
             if (candidate.trackAuth) qs.set('track_authorization', candidate.trackAuth);
@@ -713,11 +802,18 @@ async function resolveNativeSoundCloudMirror(
               !finalUrl.toLowerCase().includes('encrypted')
             ) {
               const isMp4 = trans.mimeType.includes('mp4') || finalUrl.includes('aac_');
-              return {
+              const audioExt: 'm4a' | 'mp3' = isMp4 ? 'm4a' : 'mp3';
+              const found = {
                 audioUrl: finalUrl,
-                audioExt: isMp4 ? 'm4a' : 'mp3',
+                audioExt,
                 isHls: trans.protocol === 'hls' || finalUrl.includes('.m3u8'),
               };
+              if (audioExt === preferredExt) {
+                return found;
+              }
+              if (!fallbackNonPreferred) {
+                fallbackNonPreferred = found;
+              }
             }
           } catch {
             // Try next transcoding
@@ -729,7 +825,7 @@ async function resolveNativeSoundCloudMirror(
     }
   }
 
-  return null;
+  return fallbackNonPreferred;
 }
 
 let cachedServerProbe: { available: boolean; expiresAt: number } | null = null;
@@ -921,6 +1017,8 @@ function buildServerDownloadUrl(track: Track, formatId: DownloadFormatId): strin
   if (track.album) params.set('album', track.album);
   if (track.youtubeId) params.set('youtubeId', track.youtubeId);
   if (track.streamUrl) params.set('streamUrl', track.streamUrl);
+  const artworkUrl = resolveTrackArtworkUrl(track);
+  if (artworkUrl) params.set('artworkUrl', artworkUrl);
   if (track.duration && Number.isFinite(track.duration) && track.duration > 0) {
     params.set('duration', String(Math.round(track.duration)));
   }
@@ -1174,10 +1272,12 @@ export async function downloadTrackToLocalDevice(
     }
   }
 
-  // Standalone Android APK fallback: write directly to MediaStore.Downloads/kaGO.PIaY
+  // Standalone Android APK fallback: write directly to MediaStore.Downloads/kaGO.PIaY with embedded thumbnail & metadata
   if (hasNativePublicDownloadBridge()) {
     onProgress?.({ percent: 8, loadedBytes: 0 });
     let lastNativeErr: string | null = null;
+    const artworkUrl = resolveTrackArtworkUrl(track);
+    const wantsMp3 = option.ext === 'mp3';
 
     const tryNativeSaveMusic = async (
       audioUrl: string,
@@ -1190,6 +1290,10 @@ export async function downloadTrackToLocalDevice(
         primaryUrl: audioUrl,
         fileName: nativeFilename,
         mimeType: nativeMime,
+        title: track.title || 'Track',
+        artist: track.artist || 'Unknown Artist',
+        album: track.album || 'kaGO.PIaY',
+        artworkUrl,
         onProgress: (loadedBytes, totalBytes) => {
           const percent =
             totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
@@ -1233,6 +1337,10 @@ export async function downloadTrackToLocalDevice(
           secondaryAudioUrl: secondaryAudio,
           fileName: targetFilename,
           mimeType: 'video/mp4',
+          title: track.title || 'Video',
+          artist: track.artist || 'Unknown Artist',
+          album: track.album || 'kaGO.PIaY',
+          artworkUrl,
           onProgress: (loadedBytes, totalBytes) => {
             const percent =
               totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
@@ -1262,38 +1370,80 @@ export async function downloadTrackToLocalDevice(
       );
     }
 
-    // Music: 1) YouTube direct audio -> 2) SoundCloud progressive/HLS -> 3) Audius MP3
-    if (resolved?.audioUrl) {
-      const nativeExt = resolved.audioExt === 'mp3' ? 'mp3' : 'm4a';
-      const saved = await tryNativeSaveMusic(
-        resolved.audioUrl,
-        nativeExt,
-        nativeExt === 'mp3' ? 'Classic MP3' : 'Fast M4A (128K)'
-      );
-      if (saved) return saved;
-    }
+    // Music on standalone APK:
+    // If the user explicitly asked for MP3, try genuine MP3 mirrors (Audius + SoundCloud MP3) first!
+    if (wantsMp3) {
+      const audiusUrl = await resolveBrowserAudiusMirrorUrl(track);
+      if (audiusUrl) {
+        const saved = await tryNativeSaveMusic(audiusUrl, 'mp3', 'Classic MP3 (Artwork Embedded)');
+        if (saved) return saved;
+      }
 
-    const scMirror = await resolveNativeSoundCloudMirror(track);
-    if (scMirror?.audioUrl) {
-      const saved = await tryNativeSaveMusic(
-        scMirror.audioUrl,
-        scMirror.audioExt,
-        scMirror.audioExt === 'm4a' ? 'Fast M4A (160K)' : 'Classic MP3'
-      );
-      if (saved) return saved;
-    }
+      const scMp3Mirror = await resolveNativeSoundCloudMirror(track, 'mp3');
+      if (scMp3Mirror?.audioUrl && scMp3Mirror.audioExt === 'mp3') {
+        const saved = await tryNativeSaveMusic(
+          scMp3Mirror.audioUrl,
+          'mp3',
+          'Classic MP3 (Artwork Embedded)'
+        );
+        if (saved) return saved;
+      }
 
-    const audiusUrl = await resolveBrowserAudiusMirrorUrl(track);
-    if (audiusUrl) {
-      const saved = await tryNativeSaveMusic(audiusUrl, 'mp3', 'Classic MP3');
-      if (saved) return saved;
+      // If no real MP3 source exists on standalone device, use the REAL original full-length YouTube audio (M4A) honestly
+      if (resolved?.audioUrl) {
+        const nativeExt = resolved.audioExt === 'mp3' ? 'mp3' : 'm4a';
+        const saved = await tryNativeSaveMusic(
+          resolved.audioUrl,
+          nativeExt,
+          nativeExt === 'mp3' ? 'Classic MP3 (Artwork Embedded)' : 'M4A 128K (MP3 encoder offline)'
+        );
+        if (saved) return saved;
+      }
+
+      if (scMp3Mirror?.audioUrl) {
+        const saved = await tryNativeSaveMusic(
+          scMp3Mirror.audioUrl,
+          scMp3Mirror.audioExt,
+          scMp3Mirror.audioExt === 'mp3'
+            ? 'Classic MP3 (Artwork Embedded)'
+            : 'M4A 160K (MP3 encoder offline)'
+        );
+        if (saved) return saved;
+      }
+    } else {
+      // M4A requested: prefer real full-length YouTube direct audio -> SoundCloud M4A -> Audius MP3
+      if (resolved?.audioUrl) {
+        const nativeExt = resolved.audioExt === 'mp3' ? 'mp3' : 'm4a';
+        const saved = await tryNativeSaveMusic(
+          resolved.audioUrl,
+          nativeExt,
+          nativeExt === 'mp3' ? 'Classic MP3 (Artwork Embedded)' : 'Fast M4A (128K)'
+        );
+        if (saved) return saved;
+      }
+
+      const scMirror = await resolveNativeSoundCloudMirror(track, 'm4a');
+      if (scMirror?.audioUrl) {
+        const saved = await tryNativeSaveMusic(
+          scMirror.audioUrl,
+          scMirror.audioExt,
+          scMirror.audioExt === 'm4a' ? 'Fast M4A (160K)' : 'Classic MP3 (Artwork Embedded)'
+        );
+        if (saved) return saved;
+      }
+
+      const audiusUrl = await resolveBrowserAudiusMirrorUrl(track);
+      if (audiusUrl) {
+        const saved = await tryNativeSaveMusic(audiusUrl, 'mp3', 'Classic MP3 (Artwork Embedded)');
+        if (saved) return saved;
+      }
     }
 
     throw new Error(
       lastNativeErr ||
         (serverError && !(serverError instanceof HtmlResponseFallbackError)
           ? serverError.message
-          : 'Could not download this song on device right now. Try another version from search.')
+          : 'No verified full-length copy of this song is available on device right now (only DRM-protected streams or remixes/edits were found). Try another search result or use App Downloads.')
     );
   }
 

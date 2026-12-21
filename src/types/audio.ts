@@ -84,6 +84,8 @@ export interface Track {
   resultType?: 'song' | 'video' | 'album' | 'playlist' | 'podcast';
   streamProvider?: 'youtube' | 'audius' | 'synth';
   folderPath?: string;
+  localUri?: string;
+  fileSizeBytes?: number;
   trackNumber?: number;
   genre?: string;
   bpm?: number;

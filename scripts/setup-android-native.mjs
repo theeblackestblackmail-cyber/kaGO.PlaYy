@@ -296,10 +296,25 @@ export function applyAndroidNativeOverrides(rootDir = process.cwd()) {
     }
   }
 
-  // Enable hardware acceleration for smooth WebView video & PiP playback
+  // Allow cleartext strictly to 127.0.0.1/localhost for zero-copy local SAF folder streaming
+  const xmlDir = path.join(androidMainDir, 'res', 'xml');
+  fs.mkdirSync(xmlDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(xmlDir, 'network_security_config.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>\n<network-security-config>\n    <base-config cleartextTrafficPermitted="false" />\n    <domain-config cleartextTrafficPermitted="true">\n        <domain includeSubdomains="false">127.0.0.1</domain>\n        <domain includeSubdomains="false">localhost</domain>\n    </domain-config>\n</network-security-config>\n`,
+    'utf8'
+  );
+
+  // Enable hardware acceleration and local loopback network security config
   manifest = manifest.replace(/<application([^>]*)>/, (full, attrs) => {
-    if (attrs.includes('android:hardwareAccelerated')) return full;
-    return `<application${attrs}\n        android:hardwareAccelerated="true">`;
+    let nextAttrs = attrs;
+    if (!nextAttrs.includes('android:hardwareAccelerated')) {
+      nextAttrs += '\n        android:hardwareAccelerated="true"';
+    }
+    if (!nextAttrs.includes('android:networkSecurityConfig')) {
+      nextAttrs += '\n        android:networkSecurityConfig="@xml/network_security_config"';
+    }
+    return nextAttrs === attrs ? full : `<application${nextAttrs}>`;
   });
 
   // Enable Picture-in-Picture and resizeableActivity on MainActivity

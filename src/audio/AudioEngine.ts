@@ -5,6 +5,7 @@ import {
   hasNativeHttpBridge,
   isNativeAndroidApp,
   nativeFetchText,
+  resolveNativeLocalStreamUrl,
   subscribeNativeKeepalive,
 } from '../utils/nativeMediaBridge';
 import {
@@ -363,6 +364,16 @@ class DualChannelAudioEngine {
       };
 
       if (track.source === 'local' || track.isAppDownload) {
+        const nativeLocalUrl = resolveNativeLocalStreamUrl(track.localUri);
+        if (nativeLocalUrl) {
+          const ok = await attachAndResume(nativeLocalUrl);
+          if (ok) {
+            this.isBuffering = false;
+            this.noteProgress(safeSeek, true);
+            this.emit();
+            return;
+          }
+        }
         const blob = await localDb.getAudioBlob(track.id);
         if (seq !== this.playSeq || !this.isPlaying) return;
         if (blob) {
@@ -2022,6 +2033,34 @@ class DualChannelAudioEngine {
       this.isCrossfading = false;
       incomingStrip.gainNode.gain.cancelScheduledValues(now);
       incomingStrip.gainNode.gain.setValueAtTime(1, now);
+    }
+
+    // Prefer zero-copy native Android SAF loopback stream (instant, Range-seekable, zero RAM bloat)
+    if (track.source === 'local' && track.localUri && !preloadedLocalBlob) {
+      const nativeLocalUrl = resolveNativeLocalStreamUrl(track.localUri);
+      if (nativeLocalUrl) {
+        if (this.ytActive) {
+          this.stopYouTubePlayback(wasPlaying ? crossfade : 0);
+        }
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
+        if (seq !== this.playSeq) return;
+        incomingStrip.audioEl.volume = 1.0;
+        incomingStrip.audioEl.muted = false;
+        incomingStrip.audioEl.src = nativeLocalUrl;
+        incomingStrip.audioEl.currentTime = 0;
+        this.isBuffering = false;
+        try {
+          await incomingStrip.audioEl.play();
+          this.startBgKeepalive();
+          this.scheduleProactivePreload(PRELOAD_SETTLE_DELAY_MS);
+          this.emit();
+          return;
+        } catch {
+          // Fall through to IndexedDB blob / streamUrl fallback
+        }
+      }
     }
 
     // Prefer offline stored IndexedDB audio for local imports AND Spotify-style App Downloads before any network stream

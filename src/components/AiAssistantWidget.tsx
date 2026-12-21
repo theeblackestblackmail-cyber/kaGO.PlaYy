@@ -3,6 +3,7 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  Download,
   ExternalLink,
   ListMusic,
   ListPlus,
@@ -11,6 +12,7 @@ import {
   Mic,
   Music2,
   Play,
+  Radio,
   Sliders,
   Sparkles,
   Square,
@@ -221,9 +223,9 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
     h: typeof window !== 'undefined' ? window.innerHeight : 844,
   }));
 
-  // Microphone dictation / hum recording + real audio visualizer bars
+  // Microphone dictation / hum / Shazam-style identify recording + real audio visualizer bars
   const [isRecording, setIsRecording] = useState(false);
-  const [voiceMode, setVoiceMode] = useState<'dictate' | 'hum'>('dictate');
+  const [voiceMode, setVoiceMode] = useState<'dictate' | 'hum' | 'identify'>('dictate');
   const [recordingSec, setRecordingSec] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [micBars, setMicBars] = useState<number[]>([0.18, 0.24, 0.3, 0.24, 0.18, 0.26, 0.2]);
@@ -1215,6 +1217,175 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
     ]
   );
 
+  const identifyAudioClip = useCallback(
+    async (base64: string, mimeType: string, durationElapsed: number) => {
+      const userMsgId = `u-id-${Date.now().toString(36)}`;
+      const modelMsgId = `m-id-${Date.now().toString(36)}`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: userMsgId,
+          role: 'user',
+          text: `Listen & identify song (${durationElapsed}s clip)`,
+          hasAudioClip: true,
+          audioDurationSec: durationElapsed,
+        },
+      ]);
+      setIsSending(true);
+      triggerHaptic('selection');
+
+      try {
+        const customApiBase = (import.meta.env.VITE_AI_API_URL || '').trim().replace(/\/$/, '');
+        const identifyEndpoint = customApiBase
+          ? `${customApiBase}/api/ai/identify`
+          : '/api/ai/identify';
+
+        const res = await fetch(identifyEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: base64,
+            audioMimeType: mimeType,
+          }),
+        });
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (!contentType.includes('application/json')) {
+          throw new Error(
+            'Live song recognition requires a connected server backend. Try speaking or typing a few lyrics instead.'
+          );
+        }
+
+        const data = (await res.json().catch(() => ({}))) as {
+          identified?: boolean;
+          engine?: 'fingerprint' | 'gemini-audio';
+          heardLyrics?: string;
+          candidates?: Array<{
+            title: string;
+            artist: string;
+            album?: string;
+            year?: string;
+            confidence?: 'high' | 'medium' | 'low';
+            reason?: string;
+          }>;
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(
+            data.error ||
+              'Could not identify the song right now. Hold the mic closer to the speaker and try again.'
+          );
+        }
+
+        const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+        if (!data.identified || candidates.length === 0) {
+          const lyricNote = data.heardLyrics ? ` Heard: "${data.heardLyrics}".` : '';
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: modelMsgId,
+              role: 'model',
+              text: `I couldn't get a confident match from that clip.${lyricNote} Try holding closer to the speaker for 6–8 seconds or typing a lyric clue.`,
+            },
+          ]);
+          return;
+        }
+
+        const top = candidates[0];
+        const engineLabel =
+          data.engine === 'fingerprint' ? 'Acoustic fingerprint match' : 'AI audio match';
+        const lyricSuffix = data.heardLyrics ? `\nHeard lyrics: "${data.heardLyrics}"` : '';
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: modelMsgId,
+            role: 'model',
+            text: `Matched "${top.title}" by ${top.artist}${top.year ? ` (${top.year})` : ''}.\n${engineLabel}.${lyricSuffix}`,
+            appliedBadges: [engineLabel],
+            candidates: candidates.map((c) => ({
+              label: c.title,
+              sublabel: `${c.artist}${c.album ? ` · ${c.album}` : ''}`,
+              reason: c.reason,
+              track: null,
+              resolving: true,
+            })),
+            awaitingConfirm: true,
+          },
+        ]);
+
+        const resolvedCards: ResolvedCandidateCard[] = [];
+        for (const cand of candidates) {
+          try {
+            const q = buildAiTrackSearchQuery({
+              title: cand.title,
+              artist: cand.artist,
+            });
+            const hits = await searchStreamsUnified({ query: q, category: 'songs' });
+            const matchedTrack = hits.tracks?.[0] ?? null;
+            resolvedCards.push({
+              label: matchedTrack?.title || cand.title,
+              sublabel: matchedTrack?.artist || cand.artist,
+              reason: cand.reason,
+              track: matchedTrack,
+              resolving: false,
+            });
+          } catch {
+            resolvedCards.push({
+              label: cand.title,
+              sublabel: cand.artist,
+              reason: cand.reason,
+              track: null,
+              resolving: false,
+            });
+          }
+        }
+
+        const playableTracks = resolvedCards
+          .map((r) => r.track)
+          .filter((t): t is Track => Boolean(t));
+        if (playableTracks.length > 0) {
+          setPendingAction({
+            kind: 'tracks',
+            tracks: playableTracks,
+            label: top.title,
+          });
+        }
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === modelMsgId
+              ? {
+                  ...m,
+                  candidates: resolvedCards,
+                  awaitingConfirm: Boolean(resolvedCards[0]?.track),
+                }
+              : m
+          )
+        );
+        triggerHaptic('success');
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Song identification failed. Try again closer to the speaker.';
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: modelMsgId,
+            role: 'model',
+            text: msg,
+            error: msg,
+          },
+        ]);
+      } finally {
+        setIsSending(false);
+      }
+    },
+    []
+  );
+
   const finishDictationToInput = useCallback(
     (spokenText: string) => {
       const merged = mergeDictatedPrompt(dictationBaseTextRef.current, spokenText);
@@ -1299,7 +1470,7 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
   );
 
   const startRecording = useCallback(
-    async (requestedMode: 'dictate' | 'hum' = 'dictate') => {
+    async (requestedMode: 'dictate' | 'hum' | 'identify' = 'dictate') => {
       setMicError(null);
       setIsOpen(true);
       setIsDrawerMinimized(false);
@@ -1308,6 +1479,21 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
       dictationBaseTextRef.current = inputText.trim();
       setLiveTranscript('');
       discardRecordingRef.current = false;
+
+      if (requestedMode === 'identify') {
+        const customApiBase = (import.meta.env.VITE_AI_API_URL || '').trim().replace(/\/$/, '');
+        if (isNativeAndroidApp() && !customApiBase) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `m-id-info-${Date.now().toString(36)}`,
+              role: 'model',
+              text: 'Shazam-style audio recognition needs the kaGO cloud server connected (with GEMINI_API_KEY or AUDD_API_KEY). Right now on standalone APK, tap the mic to speak lyrics or type a line from the song and I will find it for you.',
+            },
+          ]);
+          return;
+        }
+      }
 
       // 1. Voice Dictation -> transcribes straight into the editable input field & waits for user to tap Send
       if (requestedMode === 'dictate') {
@@ -1458,8 +1644,10 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
         }
       }
 
-      // 2. Raw Audio / Hum Melody Capture (when explicitly humming on web or browser lacks SpeechRecognition)
-      setVoiceMode('hum');
+      // 2. Raw Audio / Hum Melody / Shazam Identify Capture
+      const activeCaptureMode: 'hum' | 'identify' =
+        requestedMode === 'identify' ? 'identify' : 'hum';
+      setVoiceMode(activeCaptureMode);
       if (
         typeof navigator === 'undefined' ||
         !navigator.mediaDevices ||
@@ -1475,12 +1663,20 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
       }
 
       try {
+        // Disable speech echo/noise suppression during Shazam identify mode so music/beats stay crisp
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio:
+            activeCaptureMode === 'identify'
+              ? {
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                }
+              : {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true,
+                },
         });
         mediaStreamRef.current = stream;
         chunksRef.current = [];
@@ -1517,12 +1713,16 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
 
           try {
             const base64 = await blobToBase64(blob);
-            await sendAssistantRequest({
-              prompt: dictationBaseTextRef.current,
-              audioBase64: base64,
-              audioMimeType: recordedMime,
-              audioDurationSec: durationElapsed,
-            });
+            if (activeCaptureMode === 'identify') {
+              await identifyAudioClip(base64, recordedMime, durationElapsed);
+            } else {
+              await sendAssistantRequest({
+                prompt: dictationBaseTextRef.current,
+                audioBase64: base64,
+                audioMimeType: recordedMime,
+                audioDurationSec: durationElapsed,
+              });
+            }
           } catch {
             setMicError('Could not process audio clip. Please try again.');
           }
@@ -1564,7 +1764,8 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
         recordTimerRef.current = window.setInterval(() => {
           const elapsed = Math.floor((Date.now() - recordStartedAtRef.current) / 1000);
           setRecordingSec(elapsed);
-          if (elapsed >= MAX_RECORDING_SECONDS) {
+          const capSeconds = activeCaptureMode === 'identify' ? 8 : MAX_RECORDING_SECONDS;
+          if (elapsed >= capSeconds) {
             stopRecording(false);
           }
         }, 250);
@@ -1573,7 +1774,7 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
         const name = err instanceof DOMException ? err.name : '';
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
           setMicError(
-            'Microphone permission denied. Allow microphone access to speak or hum requests.'
+            'Microphone permission denied. Allow microphone access to speak, identify, or hum songs.'
           );
         } else {
           setMicError('Could not access microphone on this device.');
@@ -1583,6 +1784,7 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
     [
       cleanupRecordingResources,
       finishDictationToInput,
+      identifyAudioClip,
       inputText,
       sendAssistantRequest,
       stopRecording,
@@ -1766,9 +1968,9 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
           left: `${fabCoords.left}px`,
           top: `${fabCoords.top}px`,
         }}
-        className="touch-none select-none fixed z-[92] flex h-10 w-10 items-center justify-center rounded-full bg-[#E11D48] text-white font-display text-[15px] font-extrabold leading-none tracking-tight border-2 border-black ring-1 ring-white/25 shadow-[0_6px_22px_rgba(var(--kago-accent-rgb),0.55)] hover:bg-[#BE123C] cursor-pointer after:absolute after:-inset-1.5 after:content-['']"
+        className="liquid-glass-fab touch-none select-none fixed z-[92] flex h-11 w-11 items-center justify-center rounded-full text-white font-display text-[15px] font-extrabold leading-none tracking-tight cursor-pointer after:absolute after:-inset-1.5 after:content-['']"
       >
-        Ai
+        <span className="relative z-10 drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]">Ai</span>
       </button>
     );
   }
@@ -1785,14 +1987,14 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
       data-testid="ai-assistant-widget"
       className={`fixed z-[92] left-3 right-3 sm:left-auto sm:right-5 sm:w-[27rem] ${expandedBottomClass} flex flex-col items-end gap-2.5`}
     >
-      {/* Expandable Floating Sheet Above Capsule Input */}
+      {/* Expandable Floating Liquid Glass Sheet Above Capsule Input */}
       {showDrawer && (
-        <div className="kago-sheet-slide w-full overflow-hidden rounded-2xl border border-[#262936] bg-[#0C0D12]/95 shadow-[0_24px_60px_rgba(0,0,0,0.88)] backdrop-blur-xl">
+        <div className="liquid-glass-sheet kago-sheet-slide w-full overflow-hidden rounded-3xl">
           {/* Header */}
-          <div className="flex items-center justify-between border-b border-[#1E2028] px-4 py-2.5">
+          <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-2.5">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#E11D48] font-display text-[11px] font-extrabold text-white">
-                Ai
+              <span className="liquid-glass-fab relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full font-display text-[11px] font-extrabold text-white">
+                <span className="relative z-10">Ai</span>
               </span>
               <span className="truncate font-display text-xs font-bold text-[#F4F3F0]">
                 kaGO Ai Assistant
@@ -1846,33 +2048,51 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
               </div>
             )}
 
-            {/* Live Voice Dictation / Hum Recording Panel */}
+            {/* Live Voice Dictation / Hum / Shazam-style Song Identification Panel */}
             {isRecording && (
-              <div className="rounded-xl border border-[#E11D48]/50 bg-[#15090E] p-3 space-y-2.5">
+              <div className="rounded-2xl border border-[#E11D48]/45 bg-[#15090E]/85 backdrop-blur-md p-3.5 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[#F4F3F0]">
-                    {voiceMode === 'dictate'
-                      ? 'Listening — speak now, words type into box below...'
-                      : 'Listening — hum a melody...'}
+                    {voiceMode === 'identify'
+                      ? 'Listening for song playing nearby...'
+                      : voiceMode === 'dictate'
+                        ? 'Listening — speak now, words type into box below...'
+                        : 'Listening — hum a melody...'}
                   </span>
                   <span className="font-mono-tabular text-xs font-semibold text-[#FF4D6D]">
-                    {formatRecordingTimer(recordingSec)} / {formatRecordingTimer(MAX_RECORDING_SECONDS)}
+                    {formatRecordingTimer(recordingSec)} /{' '}
+                    {formatRecordingTimer(voiceMode === 'identify' ? 8 : MAX_RECORDING_SECONDS)}
                   </span>
                 </div>
-                {liveTranscript && (
-                  <p className="rounded-lg bg-black/40 px-2.5 py-1.5 text-xs italic text-[#F4F3F0]">
-                    "{liveTranscript}"
-                  </p>
+
+                {voiceMode === 'identify' ? (
+                  <div className="relative flex h-28 items-center justify-center">
+                    <span className="kago-sonar-ring pointer-events-none absolute h-16 w-16 rounded-full border border-[#E11D48]/70 bg-[#E11D48]/10" />
+                    <span className="kago-sonar-ring kago-sonar-ring-delay-1 pointer-events-none absolute h-16 w-16 rounded-full border border-[#FF4D6D]/60 bg-[#FF4D6D]/10" />
+                    <span className="kago-sonar-ring kago-sonar-ring-delay-2 pointer-events-none absolute h-16 w-16 rounded-full border border-white/40" />
+                    <div className="liquid-glass-fab relative z-10 flex h-16 w-16 items-center justify-center rounded-full text-white">
+                      <Radio className="relative z-10 h-7 w-7" />
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {liveTranscript && (
+                      <p className="rounded-lg bg-black/40 px-2.5 py-1.5 text-xs italic text-[#F4F3F0]">
+                        "{liveTranscript}"
+                      </p>
+                    )}
+                    <div className="flex h-8 items-end justify-center gap-1.5 px-2">
+                      {micBars.map((level, idx) => (
+                        <span
+                          key={idx}
+                          className="w-1.5 rounded-full bg-[#E11D48] transition-[height] duration-75"
+                          style={{ height: `${Math.round(level * 28)}px` }}
+                        />
+                      ))}
+                    </div>
+                  </>
                 )}
-                <div className="flex h-8 items-end justify-center gap-1.5 px-2">
-                  {micBars.map((level, idx) => (
-                    <span
-                      key={idx}
-                      className="w-1.5 rounded-full bg-[#E11D48] transition-[height] duration-75"
-                      style={{ height: `${Math.round(level * 28)}px` }}
-                    />
-                  ))}
-                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   {voiceMode === 'dictate' && (!isNativeAndroidApp() || Boolean(import.meta.env.VITE_AI_API_URL)) ? (
                     <button
@@ -1881,20 +2101,24 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
                         stopRecording(true);
                         void startRecording('hum');
                       }}
-                      className="min-h-[36px] rounded-lg border border-[#282B36] bg-[#14161D] px-2.5 py-1 text-[11px] font-medium text-[#9CA3AF] hover:text-white cursor-pointer"
+                      className="min-h-[36px] rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-[#D1D5DB] hover:text-white cursor-pointer"
                     >
                       Hum melody instead
                     </button>
                   ) : (
                     <span className="text-[11px] text-[#9CA3AF]">
-                      {voiceMode === 'dictate' ? 'Edit text & tap Send when ready' : ''}
+                      {voiceMode === 'identify'
+                        ? 'Hold closer to the speaker for best match'
+                        : voiceMode === 'dictate'
+                          ? 'Edit text & tap Send when ready'
+                          : ''}
                     </span>
                   )}
                   <div className="flex items-center gap-2 ml-auto">
                     <button
                       type="button"
                       onClick={() => stopRecording(true)}
-                      className="min-h-[38px] rounded-lg border border-[#282B36] bg-[#14161D] px-3 py-1.5 text-xs font-semibold text-[#C7C9D1] hover:text-white cursor-pointer"
+                      className="min-h-[38px] rounded-lg border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-semibold text-[#C7C9D1] hover:text-white cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -1904,7 +2128,13 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
                       className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#E11D48] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#BE123C] cursor-pointer"
                     >
                       <Check className="h-3.5 w-3.5" />
-                      <span>{voiceMode === 'dictate' ? 'Done' : 'Identify Hum'}</span>
+                      <span>
+                        {voiceMode === 'identify'
+                          ? 'Identify Now'
+                          : voiceMode === 'dictate'
+                            ? 'Done'
+                            : 'Identify Hum'}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1915,9 +2145,18 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
             {messages.length === 0 && !isRecording && !isSending && (
               <div className="space-y-2">
                 <p className="text-xs leading-relaxed text-[#9CA3AF]">
-                  Ask me like Siri: tap the mic to dictate into the box, find & confirm songs or mixes, identify lyrics, control EQ, or build playlists.
+                  Tap the wave icon to identify any song playing nearby (like Shazam), speak commands, find songs &amp; lyrics, check samples, or build playlists.
                 </p>
                 <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void startRecording('identify')}
+                    data-testid="ai-shazam-starter"
+                    className="flex min-h-[46px] items-center gap-2.5 rounded-xl border border-[#E11D48]/45 bg-[#E11D48]/12 px-3 py-2 text-left text-xs font-semibold text-[#F4F3F0] hover:bg-[#E11D48]/20 cursor-pointer"
+                  >
+                    <Radio className="h-4 w-4 shrink-0 text-[#FF4D6D]" />
+                    <span>Tap to listen &amp; identify song (Shazam)</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -1925,7 +2164,7 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
                         prompt: 'Play a Kenyan popular song by Wakadinali called Blow',
                       })
                     }
-                    className="flex min-h-[44px] items-center gap-2.5 rounded-xl border border-[#222530] bg-[#14161D] px-3 py-2 text-left text-xs font-medium text-[#F4F3F0] hover:border-[#E11D48]/60 cursor-pointer"
+                    className="flex min-h-[44px] items-center gap-2.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-left text-xs font-medium text-[#F4F3F0] hover:border-[#E11D48]/60 cursor-pointer"
                   >
                     <Play className="h-4 w-4 shrink-0 text-[#FF4D6D]" />
                     <span className="truncate">Play a Kenyan popular song by Wakadinali called Blow</span>
@@ -1933,7 +2172,7 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
                   <button
                     type="button"
                     onClick={() => void startRecording('dictate')}
-                    className="flex min-h-[44px] items-center gap-2.5 rounded-xl border border-[#222530] bg-[#14161D] px-3 py-2 text-left text-xs font-medium text-[#F4F3F0] hover:border-[#E11D48]/60 cursor-pointer"
+                    className="flex min-h-[44px] items-center gap-2.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-left text-xs font-medium text-[#F4F3F0] hover:border-[#E11D48]/60 cursor-pointer"
                   >
                     <Mic className="h-4 w-4 shrink-0 text-[#FF4D6D]" />
                     <span>Speak to type a song or command</span>
@@ -2130,6 +2369,16 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
                             </button>
                             <button
                               type="button"
+                              onClick={() => void onDownloadToApp([cand.track!])}
+                              aria-label={`Download ${cand.track.title}`}
+                              title="Save offline"
+                              className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1.5 text-xs font-semibold text-[#F4F3F0] hover:border-[#E11D48] cursor-pointer"
+                            >
+                              <Download className="h-3.5 w-3.5 text-[#FF4D6D]" />
+                              <span>Save</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleCancelConfirmation(msg.id)}
                               className="inline-flex min-h-[38px] items-center rounded-lg border border-[#282B36] bg-[#14161D] px-2.5 py-1.5 text-xs font-medium text-[#9CA3AF] hover:text-white cursor-pointer"
                             >
@@ -2256,11 +2505,34 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
         </div>
       )}
 
-      {/* Capsule Input Bar (Mic icon left + input field + send/close) */}
+      {/* Liquid Glass Capsule Input Bar (Shazam + Mic + input field + send/close) */}
       <form
         onSubmit={handleFormSubmit}
-        className="flex w-full items-center gap-1.5 rounded-full border border-[#262936] bg-[#0C0D12]/95 px-2 py-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.88)] backdrop-blur-xl"
+        className="liquid-glass-dock relative flex w-full items-center gap-1 rounded-full px-2 py-1.5"
       >
+        <button
+          type="button"
+          onClick={() => {
+            if (isSending) return;
+            if (isRecording && voiceMode === 'identify') {
+              stopRecording(false);
+            } else {
+              void startRecording('identify');
+            }
+          }}
+          disabled={isSending}
+          aria-label="Identify song playing nearby (Shazam)"
+          title="Identify playing song"
+          data-testid="ai-shazam-button"
+          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+            isRecording && voiceMode === 'identify'
+              ? 'bg-[#E11D48] text-white shadow-[0_0_18px_rgba(var(--kago-accent-rgb),0.75)]'
+              : 'liquid-glass-btn text-[#FF4D6D]'
+          }`}
+        >
+          <Radio className="h-4.5 w-4.5" />
+        </button>
+
         <button
           type="button"
           onClick={handleMicToggle}
@@ -2276,17 +2548,21 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
             isRecording
               ? voiceMode === 'dictate'
                 ? 'Tap when done speaking'
-                : 'Tap to send hummed audio'
+                : 'Tap to send audio'
               : 'Speak to type your prompt'
           }
           data-testid="ai-mic-button"
-          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
-            isRecording
+          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+            isRecording && voiceMode !== 'identify'
               ? 'bg-[#E11D48] text-white shadow-[0_0_18px_rgba(var(--kago-accent-rgb),0.75)]'
-              : 'bg-[#14161D] text-[#FF4D6D] hover:bg-[#1C1E27]'
+              : 'liquid-glass-btn text-[#FF4D6D]'
           }`}
         >
-          {isRecording ? <Square className="h-4 w-4 fill-current" /> : <Mic className="h-5 w-5" />}
+          {isRecording && voiceMode !== 'identify' ? (
+            <Square className="h-4 w-4 fill-current" />
+          ) : (
+            <Mic className="h-4.5 w-4.5" />
+          )}
         </button>
 
         <input

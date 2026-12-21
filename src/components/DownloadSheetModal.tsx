@@ -337,7 +337,8 @@ export const DownloadSheetModal: React.FC<DownloadSheetModalProps> = ({
                     <div className="min-w-0 flex-1">
                       <span className="text-sm font-semibold text-white">Download Locally</span>
                       <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                        Save MP3, M4A, or MP4 directly to your device Downloads folder.
+                        Save MP3, M4A, or MP4 directly to your device Downloads folder with
+                        cover art &amp; track info embedded.
                       </p>
                     </div>
                     <ChevronRight className="w-4.5 h-4.5 text-zinc-400 shrink-0" />

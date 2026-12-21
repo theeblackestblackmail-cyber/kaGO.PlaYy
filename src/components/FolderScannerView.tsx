@@ -11,12 +11,14 @@ import { hasNativeFolderPicker } from '../utils/nativeMediaBridge';
 
 interface FolderScannerViewProps {
   onImportTracks: (entries: Array<{ track: Track; file: File }>) => Promise<void>;
+  onImportTracksOnly?: (tracks: Track[]) => Promise<void>;
   onPickSong?: () => void;
   onBack?: () => void;
 }
 
 export const FolderScannerView: React.FC<FolderScannerViewProps> = ({
   onImportTracks,
+  onImportTracksOnly,
   onPickSong,
   onBack,
 }) => {
@@ -96,13 +98,20 @@ export const FolderScannerView: React.FC<FolderScannerViewProps> = ({
       });
 
       try {
-        const result = await importFromNativeFolderPicker((progress) => {
-          setScanStats((prev) => ({
-            ...prev,
-            scanned: progress.scanned,
-            found: progress.found,
-            currentFile: progress.currentFile,
-          }));
+        const result = await importFromNativeFolderPicker({
+          onProgress: (progress) => {
+            setScanStats((prev) => ({
+              ...prev,
+              scanned: progress.scanned,
+              found: progress.found,
+              currentFile: progress.currentFile,
+            }));
+          },
+          onTracksBatchReady: onImportTracksOnly
+            ? async (batch) => {
+                await onImportTracksOnly(batch);
+              }
+            : undefined,
         });
 
         if (result.cancelled) {
@@ -121,18 +130,23 @@ export const FolderScannerView: React.FC<FolderScannerViewProps> = ({
           return;
         }
 
-        if (result.entries.length > 0) {
+        if (result.zeroCopy) {
+          if (!onImportTracksOnly && result.tracks.length > 0) {
+            await onImportTracks(result.tracks.map((track) => ({ track, file: new File([], `${track.title}.mp3`) })));
+          }
+        } else if (result.entries.length > 0) {
           await onImportTracks(result.entries);
         }
 
+        const importedTracks = result.zeroCopy ? result.tracks : result.entries.map((e) => e.track);
         setScanStats({
-          scanned: result.entries.length,
-          found: result.entries.length,
+          scanned: importedTracks.length,
+          found: importedTracks.length,
           currentFile:
-            result.entries.length > 0 ? 'Folder scan complete' : 'No supported audio files found',
-          lastImported: result.entries.map((e) => e.track),
+            importedTracks.length > 0 ? 'Folder scan complete' : 'No supported audio files found',
+          lastImported: importedTracks.slice(0, 60),
           error:
-            result.entries.length === 0
+            importedTracks.length === 0
               ? 'No audio files (.mp3, .flac, .wav, .m4a, .ogg) were found inside that folder.'
               : '',
         });
