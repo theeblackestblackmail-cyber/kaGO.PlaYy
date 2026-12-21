@@ -73,6 +73,18 @@ export interface NativeMediaBridgeApi {
     album: string,
     artworkUrl: string
   ) => void;
+  beginCachedUpload?: (requestId: string) => boolean;
+  appendCachedUploadChunkBase64?: (requestId: string, chunkBase64: string) => boolean;
+  finalizeCachedUploadToPublicDownloadsWithMetaAsync?: (
+    requestId: string,
+    fileName: string,
+    mimeType: string,
+    title: string,
+    artist: string,
+    album: string,
+    artworkUrl: string
+  ) => void;
+  cancelCachedUpload?: (requestId: string) => void;
   startSpeechDictation?: (requestId: string) => void;
   stopSpeechDictation?: (discard: boolean) => void;
 }
@@ -182,6 +194,15 @@ export function hasNativePublicDownloadBridge(): boolean {
   return (
     typeof window !== 'undefined' &&
     typeof window.KaGoNative?.saveMediaToPublicDownloadsAsync === 'function'
+  );
+}
+
+export function hasNativePublicUploadBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.KaGoNative?.beginCachedUpload === 'function' &&
+    typeof window.KaGoNative?.appendCachedUploadChunkBase64 === 'function' &&
+    typeof window.KaGoNative?.finalizeCachedUploadToPublicDownloadsWithMetaAsync === 'function'
   );
 }
 
@@ -736,6 +757,141 @@ export function saveNativeMediaToPublicDownloads(params: {
           totalBytes: 0,
           error: 'Could not launch native download.',
         });
+      }
+    }
+  });
+}
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  const step = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + step));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Streams in-memory converted bytes (e.g. genuine on-device LAME MP3) in 96 KB chunks
+ * into Android's cache directory, then tags (ID3v2.3 / covr + thumbnail) and saves
+ * directly to Downloads/kaGO.PIaY without hitting JNI Binder size limits.
+ */
+export function saveNativeBytesToPublicDownloads(params: {
+  bytes: Uint8Array;
+  fileName: string;
+  mimeType: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  artworkUrl?: string;
+  onProgress?: (loadedBytes: number, totalBytes: number) => void;
+  timeoutMs?: number;
+}): Promise<{ ok: boolean; totalBytes: number; error?: string }> {
+  if (!hasNativePublicUploadBridge()) {
+    return Promise.resolve({
+      ok: false,
+      totalBytes: 0,
+      error: 'Native upload bridge unavailable.',
+    });
+  }
+
+  const bridge = window.KaGoNative!;
+  const requestId = `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const timeoutMs = params.timeoutMs ?? 120000;
+  const totalBytes = params.bytes.byteLength;
+  const CHUNK_SIZE = 96 * 1024;
+
+  return new Promise((resolve) => {
+    let settled = false;
+
+    const cleanup = () => {
+      window.removeEventListener('kago-native-dl-done', onDoneEvent);
+      window.clearTimeout(timer);
+    };
+
+    const onDoneEvent = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          requestId?: string;
+          ok?: boolean;
+          totalBytes?: number;
+          error?: string;
+        }>
+      )?.detail;
+      if (!detail || detail.requestId !== requestId || settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        ok: Boolean(detail.ok),
+        totalBytes: detail.totalBytes || totalBytes,
+        error: detail.error || undefined,
+      });
+    };
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        bridge.cancelCachedUpload?.(requestId);
+      } catch {
+        // Ignore
+      }
+      resolve({
+        ok: false,
+        totalBytes: 0,
+        error: 'Saving converted audio timed out.',
+      });
+    }, timeoutMs);
+
+    window.addEventListener('kago-native-dl-done', onDoneEvent);
+
+    try {
+      const started = bridge.beginCachedUpload!(requestId);
+      if (!started) {
+        settled = true;
+        cleanup();
+        resolve({ ok: false, totalBytes: 0, error: 'Could not initialize native temp file.' });
+        return;
+      }
+
+      for (let offset = 0; offset < totalBytes; offset += CHUNK_SIZE) {
+        const chunk = params.bytes.subarray(offset, Math.min(totalBytes, offset + CHUNK_SIZE));
+        const ok = bridge.appendCachedUploadChunkBase64!(requestId, encodeBytesToBase64(chunk));
+        if (!ok) {
+          try {
+            bridge.cancelCachedUpload?.(requestId);
+          } catch {
+            // Ignore
+          }
+          settled = true;
+          cleanup();
+          resolve({ ok: false, totalBytes: 0, error: 'Failed writing converted audio chunk.' });
+          return;
+        }
+        params.onProgress?.(Math.min(totalBytes, offset + chunk.byteLength), totalBytes);
+      }
+
+      bridge.finalizeCachedUploadToPublicDownloadsWithMetaAsync!(
+        requestId,
+        params.fileName,
+        params.mimeType,
+        params.title || '',
+        params.artist || '',
+        params.album || '',
+        params.artworkUrl || ''
+      );
+    } catch {
+      try {
+        bridge.cancelCachedUpload?.(requestId);
+      } catch {
+        // Ignore
+      }
+      if (!settled) {
+        settled = true;
+        cleanup();
+        resolve({ ok: false, totalBytes: 0, error: 'Unable to save converted file to Downloads.' });
       }
     }
   });

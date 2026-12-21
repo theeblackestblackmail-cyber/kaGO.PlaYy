@@ -1315,21 +1315,50 @@ public class MainActivity extends BridgeActivity {
         return isAllowedDownloadMediaUrl(urlString);
     }
 
-    private static boolean isAllowedDownloadMediaUrl(String urlString) {
+    private static boolean isPrivateOrLocalHost(String host) {
+        if (host == null) return true;
+        String lower = host.toLowerCase(Locale.US);
+        if (lower.startsWith("[") && lower.endsWith("]") && lower.length() > 2) {
+            lower = lower.substring(1, lower.length() - 1);
+        }
+        return lower.isEmpty()
+            || "localhost".equals(lower)
+            || lower.endsWith(".localhost")
+            || lower.endsWith(".local")
+            || lower.endsWith(".internal")
+            || "0.0.0.0".equals(lower)
+            || lower.startsWith("127.")
+            || lower.startsWith("10.")
+            || lower.startsWith("192.168.")
+            || lower.startsWith("169.254.")
+            || lower.matches("^172\\.(1[6-9]|2\\d|3[0-1])\\..*")
+            || "::1".equals(lower)
+            || "::".equals(lower)
+            || lower.startsWith("fc")
+            || lower.startsWith("fd")
+            || lower.startsWith("fe80");
+    }
+
+    private static boolean isSafePublicHttpsUrl(String urlString) {
         if (urlString == null || !urlString.startsWith("https://")) return false;
+        try {
+            Uri uri = Uri.parse(urlString);
+            if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+            if (uri.getUserInfo() != null && !uri.getUserInfo().isEmpty()) return false;
+            String host = uri.getHost();
+            return !isPrivateOrLocalHost(host);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isAllowedDownloadMediaUrl(String urlString) {
+        if (!isSafePublicHttpsUrl(urlString)) return false;
         try {
             Uri uri = Uri.parse(urlString);
             String host = uri.getHost();
             if (host == null) return false;
             String lower = host.toLowerCase(Locale.US);
-            if ("localhost".equals(lower)
-                || "127.0.0.1".equals(lower)
-                || "0.0.0.0".equals(lower)
-                || lower.startsWith("10.")
-                || lower.startsWith("192.168.")
-                || lower.matches("^172\\.(1[6-9]|2\\d|3[0-1])\\..*")) {
-                return false;
-            }
             return "googlevideo.com".equals(lower)
                 || lower.endsWith(".googlevideo.com")
                 || "audius.co".equals(lower)
@@ -1427,8 +1456,9 @@ public class MainActivity extends BridgeActivity {
         String rangeHeader
     ) throws Exception {
         String current = urlString;
-        for (int hops = 0; hops < 6; hops++) {
-            if (!isAllowedDownloadMediaUrl(current)) {
+        for (int hops = 0; hops < 8; hops++) {
+            // Hop 0 must be an explicitly allowed media origin; redirects may hop to any safe public HTTPS CDN (e.g. Audius content nodes)
+            if (hops == 0 ? !isAllowedDownloadMediaUrl(current) : !isSafePublicHttpsUrl(current)) {
                 throw new Exception("Redirect target host not permitted.");
             }
             String lower = current.toLowerCase(Locale.US);
@@ -1562,7 +1592,7 @@ public class MainActivity extends BridgeActivity {
                 Matcher mapMatcher = mapPattern.matcher(line);
                 if (mapMatcher.find()) {
                     String mapUri = new URL(baseUrl, mapMatcher.group(1)).toString();
-                    if (!isAllowedDownloadMediaUrl(mapUri)) {
+                    if (!isSafePublicHttpsUrl(mapUri)) {
                         throw new Exception("HLS init segment host not permitted.");
                     }
                     segmentUrls.add(0, mapUri);
@@ -1571,7 +1601,7 @@ public class MainActivity extends BridgeActivity {
             }
             if (line.startsWith("#")) continue;
             String segUrl = new URL(baseUrl, line).toString();
-            if (!isAllowedDownloadMediaUrl(segUrl)) {
+            if (!isSafePublicHttpsUrl(segUrl)) {
                 throw new Exception("HLS segment host not permitted.");
             }
             segmentUrls.add(segUrl);
@@ -1870,14 +1900,23 @@ public class MainActivity extends BridgeActivity {
         extractor.selectTrack(sourceTrackIndex);
         ByteBuffer buffer = ByteBuffer.allocate(Math.max(256 * 1024, bufferSize));
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long lastPtsUs = -1L;
         while (true) {
             info.offset = 0;
             info.size = extractor.readSampleData(buffer, 0);
             if (info.size < 0) {
                 break;
             }
-            info.presentationTimeUs = Math.max(0L, extractor.getSampleTime());
-            info.flags = extractor.getSampleFlags();
+            long samplePtsUs = Math.max(0L, extractor.getSampleTime());
+            if (lastPtsUs >= 0L && samplePtsUs < lastPtsUs) {
+                samplePtsUs = lastPtsUs;
+            }
+            lastPtsUs = samplePtsUs;
+            info.presentationTimeUs = samplePtsUs;
+            int rawFlags = extractor.getSampleFlags();
+            info.flags = (rawFlags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                ? MediaCodec.BUFFER_FLAG_SYNC_FRAME
+                : 0;
             muxer.writeSampleData(muxerTrackIndex, buffer, info);
             extractor.advance();
         }
@@ -1898,6 +1937,9 @@ public class MainActivity extends BridgeActivity {
                 MediaFormat fmt = videoExtractor.getTrackFormat(i);
                 String mime = fmt.getString(MediaFormat.KEY_MIME);
                 if (mime != null && mime.startsWith("video/")) {
+                    if (mime.contains("av01")) {
+                        throw new Exception("AV1 video stream is not supported by device MP4 muxer.");
+                    }
                     vTrackIdx = i;
                     vFormat = fmt;
                     break;
@@ -1910,6 +1952,9 @@ public class MainActivity extends BridgeActivity {
                 MediaFormat fmt = audioExtractor.getTrackFormat(i);
                 String mime = fmt.getString(MediaFormat.KEY_MIME);
                 if (mime != null && mime.startsWith("audio/")) {
+                    if (mime.contains("opus") || mime.contains("vorbis")) {
+                        throw new Exception("WebM/Opus audio is not supported inside MP4 container.");
+                    }
                     aTrackIdx = i;
                     aFormat = fmt;
                     break;
@@ -2044,8 +2089,8 @@ public class MainActivity extends BridgeActivity {
     private static byte[] downloadArtworkBytes(String artworkUrl) {
         if (!isAllowedArtworkUrl(artworkUrl)) return null;
         String current = artworkUrl.trim();
-        for (int hops = 0; hops < 4; hops++) {
-            if (!isAllowedArtworkUrl(current)) return null;
+        for (int hops = 0; hops < 5; hops++) {
+            if (hops == 0 ? !isAllowedArtworkUrl(current) : !isSafePublicHttpsUrl(current)) return null;
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(current);
@@ -3205,6 +3250,90 @@ public class MainActivity extends BridgeActivity {
                     if (muxTmp.exists()) {
                         //noinspection ResultOfMethodCallIgnored
                         muxTmp.delete();
+                    }
+                }
+            });
+        }
+        @JavascriptInterface
+        public boolean beginCachedUpload(final String requestId) {
+            try {
+                File upFile = new File(getCacheDir(), "kago_up_" + sanitizeCacheId(requestId));
+                if (upFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    upFile.delete();
+                }
+                return upFile.createNewFile();
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean appendCachedUploadChunkBase64(
+            final String requestId,
+            final String chunkBase64
+        ) {
+            if (chunkBase64 == null || chunkBase64.isEmpty()) return true;
+            try {
+                byte[] decoded = Base64.decode(chunkBase64, Base64.DEFAULT);
+                if (decoded == null || decoded.length == 0) return true;
+                if (decoded.length > 512 * 1024) return false;
+                File upFile = new File(getCacheDir(), "kago_up_" + sanitizeCacheId(requestId));
+                if (upFile.length() + decoded.length > 150L * 1024L * 1024L) {
+                    return false;
+                }
+                try (FileOutputStream out = new FileOutputStream(upFile, true)) {
+                    out.write(decoded);
+                }
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void cancelCachedUpload(final String requestId) {
+            try {
+                File upFile = new File(getCacheDir(), "kago_up_" + sanitizeCacheId(requestId));
+                if (upFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    upFile.delete();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void finalizeCachedUploadToPublicDownloadsWithMetaAsync(
+            final String requestId,
+            final String fileName,
+            final String mimeType,
+            final String title,
+            final String artist,
+            final String album,
+            final String artworkUrl
+        ) {
+            networkExecutor.execute(() -> {
+                File upFile = new File(getCacheDir(), "kago_up_" + sanitizeCacheId(requestId));
+                try {
+                    if (!upFile.exists() || upFile.length() < 4096L) {
+                        throw new Exception("Converted audio file was empty or incomplete.");
+                    }
+                    // Embed cover artwork thumbnail & track metadata (MP3 ID3v2.3 APIC / M4A covr)
+                    tagDownloadedAudioFile(upFile, fileName, mimeType, title, artist, album, artworkUrl);
+                    long savedBytes = writeFileToPublicDownloads(upFile, fileName, mimeType);
+                    emitDownloadDone(requestId, true, savedBytes, "");
+                } catch (Exception ex) {
+                    emitDownloadDone(
+                        requestId,
+                        false,
+                        0L,
+                        ex.getMessage() != null ? ex.getMessage() : "Unable to save converted audio to Downloads."
+                    );
+                } finally {
+                    if (upFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        upFile.delete();
                     }
                 }
             });

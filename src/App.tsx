@@ -1415,7 +1415,7 @@ export default function App() {
         try {
           const result = await downloadTrackToLocalDevice(track, formatId, (p) => {
             setActiveDownload({
-              label: track.title,
+              label: p.label ? `${track.title} · ${p.label}` : track.title,
               current: i + 1,
               total: tracksToExport.length,
               percent: p.percent,

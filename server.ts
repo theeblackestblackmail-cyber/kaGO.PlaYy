@@ -960,22 +960,33 @@ async function resolveYouTubeDirectMedia(youtubeId: string): Promise<YouTubeReso
       if (!pickedAudio?.url && !muxed18?.url) continue;
 
       const videoStreams: ServerDirectMedia['videoStreams'] = {};
-      const desiredVideoItags: Array<{ res: '144p' | '240p' | '360p' | '480p' | '720p'; itag: number }> = [
-        { res: '144p', itag: 160 },
-        { res: '240p', itag: 133 },
-        { res: '360p', itag: 134 },
-        { res: '480p', itag: 135 },
-        { res: '720p', itag: 136 },
+      const desiredVideoItags: Array<{
+        res: '144p' | '240p' | '360p' | '480p' | '720p';
+        itags: number[];
+      }> = [
+        { res: '144p', itags: [160, 394] },
+        { res: '240p', itags: [133, 395] },
+        { res: '360p', itags: [134, 396] },
+        { res: '480p', itags: [135, 397] },
+        { res: '720p', itags: [136, 298, 398] },
       ];
 
       for (const target of desiredVideoItags) {
         const match =
-          adaptive.find((f) => f.itag === target.itag && f.url) ||
+          adaptive.find((f) => f.itag === target.itags[0] && f.url) ||
+          adaptive.find((f) => target.itags[1] && f.itag === target.itags[1] && f.url && !(f.mimeType || '').includes('av01')) ||
           adaptive.find(
             (f) =>
               (f.mimeType || '').includes('video/mp4') &&
               (f.mimeType || '').includes('avc1') &&
-              f.qualityLabel === target.res &&
+              (f.qualityLabel || '').startsWith(target.res) &&
+              f.url
+          ) ||
+          adaptive.find(
+            (f) =>
+              (f.mimeType || '').includes('video/mp4') &&
+              !(f.mimeType || '').includes('av01') &&
+              (f.qualityLabel || '').startsWith(target.res) &&
               f.url
           );
         if (match?.url) {

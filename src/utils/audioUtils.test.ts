@@ -4235,7 +4235,7 @@ test('download pipeline rejects wrong-artist SoundCloud tracks like TRIPP97, rec
       )
     );
     assert.equal(localRes.filename, 'Wakadinali - Blow Deluxe.m4a');
-    assert.ok(localRes.actualFormatLabel.includes('MP3 encoder offline'));
+    assert.ok(localRes.actualFormatLabel.includes('Direct'));
     assert.ok(fakeAudioBase64.length > 0);
   } finally {
     globalThis.fetch = prevFetch;
@@ -4252,4 +4252,287 @@ test('download pipeline rejects wrong-artist SoundCloud tracks like TRIPP97, rec
   assert.ok(javaSrc.includes('getLocalMediaBaseUrl()'));
   assert.ok(javaSrc.includes('kago-native-folder-batch'));
 });
+
+test('on-device LAME MP3 converter encodes genuine MP3 frames, chunked upload bridge saves with thumbnail metadata, and redirects allow safe public HTTPS CDNs', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { encodePcmToMp3Bytes, normalizeMp3Bitrate } = await import('./mp3Converter');
+  const { saveNativeBytesToPublicDownloads } = await import('./nativeMediaBridge');
+
+  // 1. Bitrate normalization maps format picker values to valid MPEG-1 Layer III rates
+  assert.equal(normalizeMp3Bitrate(70), 64);
+  assert.equal(normalizeMp3Bitrate(128), 128);
+  assert.equal(normalizeMp3Bitrate(160), 160);
+  assert.equal(normalizeMp3Bitrate(320), 320);
+
+  // 2. Encode 0.4s of stereo 44.1kHz sine wave into a genuine MP3 stream
+  const sampleRate = 44100;
+  const totalSamples = Math.floor(sampleRate * 0.4);
+  const left = new Float32Array(totalSamples);
+  const right = new Float32Array(totalSamples);
+  for (let i = 0; i < totalSamples; i++) {
+    left[i] = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.4;
+    right[i] = Math.sin((2 * Math.PI * 660 * i) / sampleRate) * 0.4;
+  }
+  const mp3Bytes = await encodePcmToMp3Bytes(left, right, sampleRate, 160);
+  assert.ok(mp3Bytes.byteLength > 4096, `Expected genuine MP3 bytes, got ${mp3Bytes.byteLength}`);
+  // MPEG audio frame sync: 11 set bits (0xFF followed by top 3 bits 0xE0)
+  assert.equal(mp3Bytes[0], 0xff);
+  assert.equal((mp3Bytes[1] & 0xe0), 0xe0);
+
+  // 3. Verify chunked upload bridge sends all chunks + metadata and reconstructs byte-for-byte
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(ev: { detail?: unknown }) => void>>();
+  let startedId = '';
+  const receivedChunks: Buffer[] = [];
+  let finalizedMeta: { fileName: string; mimeType: string; artworkUrl: string } | null = null;
+
+  (globalThis as { window?: unknown }).window = {
+    KaGoNative: {
+      beginCachedUpload: (reqId: string) => {
+        startedId = reqId;
+        return true;
+      },
+      appendCachedUploadChunkBase64: (_reqId: string, b64: string) => {
+        receivedChunks.push(Buffer.from(b64, 'base64'));
+        return true;
+      },
+      cancelCachedUpload: () => {},
+      finalizeCachedUploadToPublicDownloadsWithMetaAsync: (
+        requestId: string,
+        fileName: string,
+        mimeType: string,
+        _title: string,
+        _artist: string,
+        _album: string,
+        artworkUrl: string
+      ) => {
+        finalizedMeta = { fileName, mimeType, artworkUrl };
+        const totalBytes = receivedChunks.reduce((acc, b) => acc + b.length, 0);
+        setTimeout(() => {
+          listeners.get('kago-native-dl-done')?.forEach((fn) =>
+            fn({ detail: { requestId, ok: true, totalBytes, error: '' } })
+          );
+        }, 1);
+      },
+    },
+    addEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name)!.add(fn);
+    },
+    removeEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      listeners.get(name)?.delete(fn);
+    },
+    setTimeout,
+    clearTimeout,
+  };
+
+  try {
+    const bigPayload = new Uint8Array(210 * 1024);
+    for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = i % 251;
+    const uploadRes = await saveNativeBytesToPublicDownloads({
+      bytes: bigPayload,
+      fileName: 'Travis Scott - FE!N.mp3',
+      mimeType: 'audio/mpeg',
+      title: 'FE!N',
+      artist: 'Travis Scott',
+      album: 'UTOPIA',
+      artworkUrl: 'https://i.ytimg.com/vi/B9synWjqBn8/hqdefault.jpg',
+    });
+    assert.ok(startedId.startsWith('up-'));
+    assert.equal(uploadRes.ok, true);
+    assert.ok(receivedChunks.length >= 3, 'Payload must stream in <=96KB chunks to avoid Binder limits');
+    const rebuilt = Buffer.concat(receivedChunks);
+    assert.equal(rebuilt.length, bigPayload.length);
+    assert.equal(Buffer.compare(rebuilt, Buffer.from(bigPayload)), 0);
+    assert.deepEqual(finalizedMeta, {
+      fileName: 'Travis Scott - FE!N.mp3',
+      mimeType: 'audio/mpeg',
+      artworkUrl: 'https://i.ytimg.com/vi/B9synWjqBn8/hqdefault.jpg',
+    });
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+
+  // 4. Static audit of SSRF-safe redirect allowlist + upload bridge in MainActivity.java
+  const javaSrc = readFileSync('android-native/java/com/kagoplay/workstation/MainActivity.java', 'utf8');
+  assert.ok(javaSrc.includes('isPrivateOrLocalHost('));
+  assert.ok(javaSrc.includes('isSafePublicHttpsUrl('));
+  assert.ok(javaSrc.includes('hops == 0 ? !isAllowedDownloadMediaUrl(current) : !isSafePublicHttpsUrl(current)'));
+  assert.ok(javaSrc.includes('hops == 0 ? !isAllowedArtworkUrl(current) : !isSafePublicHttpsUrl(current)'));
+  assert.ok(javaSrc.includes('beginCachedUpload('));
+  assert.ok(javaSrc.includes('appendCachedUploadChunkBase64('));
+  assert.ok(javaSrc.includes('finalizeCachedUploadToPublicDownloadsWithMetaAsync('));
+  assert.ok(javaSrc.includes('getLocalMediaBaseUrl()'));
+  assert.ok(javaSrc.includes('kago-native-folder-batch'));
+});
+
+test('all video pixel formats (144p-720p60) prioritize exact resolution across clients, pair AAC audio only, and harden Android MediaMuxer', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { downloadTrackToLocalDevice } = await import('./streamDownloads');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  const listeners = new Map<string, Set<(ev: { detail?: unknown }) => void>>();
+  const emit = (name: string, detail: unknown) => {
+    listeners.get(name)?.forEach((fn) => fn({ detail }));
+  };
+  const calls: Array<{ primary: string; secondary: string }> = [];
+
+  (globalThis as { window?: unknown }).window = {
+    location: { protocol: 'https:', hostname: 'localhost' },
+    KaGoNative: {
+      fetchUrlPostAsync: (requestId: string, _url: string, body: string) => {
+        setTimeout(() => {
+          let payload: unknown = {};
+          if (body.includes('"IOS"')) {
+            // Client 1 only has 360p muxed + Opus audio (NO 720p, NO MP4 audio!)
+            payload = {
+              videoDetails: { lengthSeconds: '193' },
+              streamingData: {
+                formats: [
+                  {
+                    itag: 18,
+                    mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                    contentLength: '6000000',
+                    url: 'https://rr1.googlevideo.com/videoplayback?c=IOS&itag=18',
+                  },
+                ],
+                adaptiveFormats: [
+                  {
+                    itag: 251,
+                    mimeType: 'audio/webm; codecs="opus"',
+                    contentLength: '3000000',
+                    url: 'https://rr1.googlevideo.com/videoplayback?c=IOS&itag=251-opus',
+                  },
+                  {
+                    itag: 398,
+                    mimeType: 'video/mp4; codecs="av01.0.05M.08"',
+                    qualityLabel: '720p',
+                    contentLength: '12000000',
+                    url: 'https://rr1.googlevideo.com/videoplayback?c=IOS&itag=398-av1',
+                  },
+                ],
+              },
+            };
+          } else if (body.includes('"1.61.48"')) {
+            // Client 2 has 720p60 H.264 (itag 298) + real AAC/MP4 audio (itag 140)
+            payload = {
+              videoDetails: { lengthSeconds: '193' },
+              streamingData: {
+                adaptiveFormats: [
+                  {
+                    itag: 298,
+                    mimeType: 'video/mp4; codecs="avc1.4d4020"',
+                    qualityLabel: '720p60',
+                    contentLength: '18000000',
+                    url: 'https://rr2.googlevideo.com/videoplayback?c=ANDROID_VR&itag=298-720p60',
+                  },
+                  {
+                    itag: 140,
+                    mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                    contentLength: '3200000',
+                    url: 'https://rr2.googlevideo.com/videoplayback?c=ANDROID_VR&itag=140-aac',
+                  },
+                  {
+                    itag: 135,
+                    mimeType: 'video/mp4; codecs="avc1.4d401f"',
+                    qualityLabel: '480p',
+                    contentLength: '10000000',
+                    url: 'https://rr2.googlevideo.com/videoplayback?c=ANDROID_VR&itag=135-480p',
+                  },
+                ],
+              },
+            };
+          }
+          emit('kago-native-http', {
+            requestId,
+            ok: true,
+            status: 200,
+            bodyBase64: Buffer.from(JSON.stringify(payload), 'utf8').toString('base64'),
+          });
+        }, 1);
+      },
+      saveMediaToPublicDownloadsAsync: () => {},
+      saveMediaToPublicDownloadsWithMetaAsync: (
+        requestId: string,
+        primaryUrl: string,
+        secondaryAudioUrl: string
+      ) => {
+        calls.push({ primary: primaryUrl, secondary: secondaryAudioUrl });
+        setTimeout(() => {
+          emit('kago-native-dl-done', {
+            requestId,
+            ok: true,
+            totalBytes: 21000000,
+            error: '',
+          });
+        }, 2);
+      },
+    },
+    addEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name)!.add(fn);
+    },
+    removeEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      listeners.get(name)?.delete(fn);
+    },
+    setTimeout,
+    clearTimeout,
+  };
+
+  globalThis.fetch = (async () =>
+    new Response('<html>offline</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    })) as typeof fetch;
+
+  const videoTrack = {
+    id: 'yt-B9synWjqBn8',
+    title: 'FE!N',
+    artist: 'Travis Scott',
+    album: 'UTOPIA',
+    duration: 193,
+    source: 'stream' as const,
+    youtubeId: 'B9synWjqBn8',
+    artworkUrl: 'https://i.ytimg.com/vi/B9synWjqBn8/hqdefault.jpg',
+    addedAt: 1,
+  };
+
+  try {
+    // 720p must skip AV1 & Opus on Client 1, find 720p60 H.264 on Client 2, and pair with itag=140 AAC!
+    const res720 = await downloadTrackToLocalDevice(videoTrack, 'mp4-720p');
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].primary.includes('itag=298-720p60'));
+    assert.ok(calls[0].secondary.includes('itag=140-aac'));
+    assert.ok(!calls[0].primary.includes('av1'));
+    assert.ok(!calls[0].secondary.includes('opus'));
+    assert.equal(res720.actualFormatLabel, 'High quality (720p)');
+
+    // 480p must pick exact 480p H.264 + AAC
+    calls.length = 0;
+    const res480 = await downloadTrackToLocalDevice(videoTrack, 'mp4-480p');
+    assert.ok(calls[0].primary.includes('itag=135-480p'));
+    assert.ok(calls[0].secondary.includes('itag=140-aac'));
+    assert.equal(res480.actualFormatLabel, 'Fast (480p)');
+
+    // 360p must use universal muxed itag=18 directly (no separate audio mux needed)
+    calls.length = 0;
+    const res360 = await downloadTrackToLocalDevice(videoTrack, 'mp4-360p');
+    assert.ok(calls[0].primary.includes('itag=18'));
+    assert.equal(calls[0].secondary, '');
+    assert.equal(res360.actualFormatLabel, 'Fast (360p)');
+  } finally {
+    globalThis.fetch = prevFetch;
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+
+  // Verify Android MediaMuxer hardening
+  const javaSrc = readFileSync('android-native/java/com/kagoplay/workstation/MainActivity.java', 'utf8');
+  assert.ok(javaSrc.includes('long lastPtsUs = -1L;'));
+  assert.ok(javaSrc.includes('MediaCodec.BUFFER_FLAG_SYNC_FRAME'));
+  assert.ok(javaSrc.includes('mime.contains("av01")'));
+  assert.ok(javaSrc.includes('mime.contains("opus") || mime.contains("vorbis")'));
+});
+
+
 

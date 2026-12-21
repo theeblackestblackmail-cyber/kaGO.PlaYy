@@ -1,13 +1,16 @@
 import type { Track } from '../types/audio';
+import { convertAudioBytesToMp3, normalizeMp3Bitrate } from './mp3Converter';
 import {
   downloadToCacheNative,
   hasNativeHttpBridge,
   hasNativeHttpPostBridge,
   hasNativeMediaDownloadBridge,
   hasNativePublicDownloadBridge,
+  hasNativePublicUploadBridge,
   nativeFetchText,
   nativePostJson,
   readCachedDownloadBytes,
+  saveNativeBytesToPublicDownloads,
   saveNativeMediaToPublicDownloads,
 } from './nativeMediaBridge';
 
@@ -151,6 +154,7 @@ export interface DownloadProgressInfo {
 
 export interface ResolvedDirectMedia {
   audioUrl?: string;
+  mp4AudioUrl?: string;
   audioExt?: 'm4a' | 'webm' | 'mp3';
   audioContentLength?: number;
   muxed360Url?: string;
@@ -529,27 +533,44 @@ function parseDirectYouTubePlayerJson(
   const anyMp4Audio = adaptive.find((f) => (f.mimeType || '').includes('audio/mp4') && f.url);
   const anyAudio = adaptive.find((f) => (f.mimeType || '').startsWith('audio/') && f.url);
   const pickedAudio = m4a140 || anyMp4Audio || anyAudio;
+  const pickedMp4Audio = m4a140 || anyMp4Audio;
   const muxed18 = formats.find((f) => f.itag === 18 && f.url);
 
   if (!pickedAudio?.url && !muxed18?.url) return null;
 
   const videoStreams: ResolvedDirectMedia['videoStreams'] = {};
-  const desiredVideoItags: Array<{ res: '144p' | '240p' | '360p' | '480p' | '720p'; itag: number }> = [
-    { res: '144p', itag: 160 },
-    { res: '240p', itag: 133 },
-    { res: '360p', itag: 134 },
-    { res: '480p', itag: 135 },
-    { res: '720p', itag: 136 },
+  const desiredVideoItags: Array<{
+    res: '144p' | '240p' | '360p' | '480p' | '720p';
+    itags: number[];
+  }> = [
+    { res: '144p', itags: [160, 394] },
+    { res: '240p', itags: [133, 395] },
+    { res: '360p', itags: [134, 396] },
+    { res: '480p', itags: [135, 397] },
+    { res: '720p', itags: [136, 298, 398] },
   ];
 
+  const isMuxerSafeMp4Video = (mime?: string) => {
+    const m = (mime || '').toLowerCase();
+    return m.includes('video/mp4') && !m.includes('av01');
+  };
+
   for (const target of desiredVideoItags) {
+    // Strictly prefer H.264/AVC1 (universal across all Android MediaMuxer API 24+ devices)
     const match =
-      adaptive.find((f) => f.itag === target.itag && f.url) ||
+      adaptive.find((f) => f.itag === target.itags[0] && f.url) ||
+      adaptive.find((f) => target.itags[1] && f.itag === target.itags[1] && f.url && isMuxerSafeMp4Video(f.mimeType)) ||
       adaptive.find(
         (f) =>
-          (f.mimeType || '').includes('video/mp4') &&
-          (f.mimeType || '').includes('avc1') &&
-          f.qualityLabel === target.res &&
+          (f.mimeType || '').toLowerCase().includes('video/mp4') &&
+          (f.mimeType || '').toLowerCase().includes('avc1') &&
+          (f.qualityLabel || '').startsWith(target.res) &&
+          f.url
+      ) ||
+      adaptive.find(
+        (f) =>
+          isMuxerSafeMp4Video(f.mimeType) &&
+          (f.qualityLabel || '').startsWith(target.res) &&
           f.url
       );
     if (match?.url) {
@@ -564,6 +585,7 @@ function parseDirectYouTubePlayerJson(
   const audioMime = pickedAudio?.mimeType || '';
   return {
     audioUrl: pickedAudio?.url || muxed18?.url,
+    mp4AudioUrl: pickedMp4Audio?.url,
     audioExt: audioMime.includes('webm') ? 'webm' : 'm4a',
     audioContentLength: Number(pickedAudio?.contentLength || 0) || 0,
     muxed360Url: muxed18?.url,
@@ -1459,17 +1481,20 @@ export async function downloadTrackToLocalDevice(
     const resolved = resolvedCandidates[0] ?? null;
 
     if (option.category === 'video' && option.resolutionLabel) {
-      for (const candidateResolved of resolvedCandidates) {
-        const resKey = option.resolutionLabel as '144p' | '240p' | '360p' | '480p' | '720p';
-        const adaptiveVideo = candidateResolved.videoStreams[resKey];
-        const primaryUrl =
-          adaptiveVideo?.url ||
-          (resKey === '360p' ? candidateResolved.muxed360Url : undefined) ||
-          candidateResolved.muxed360Url;
-        const secondaryAudio = adaptiveVideo?.url ? candidateResolved.audioUrl : undefined;
+      type VideoRes = '144p' | '240p' | '360p' | '480p' | '720p';
+      const requestedRes = option.resolutionLabel as VideoRes;
+      const allResOrder: VideoRes[] = ['720p', '480p', '360p', '240p', '144p'];
+      const requestedIdx = allResOrder.indexOf(requestedRes);
+      const fallbackResOrder = allResOrder.slice(requestedIdx >= 0 ? requestedIdx : 0);
 
-        if (!primaryUrl) continue;
+      // Pair adaptive video strictly with AAC/MP4 audio (Android MediaMuxer rejects WebM/Opus in MP4)
+      const bestGlobalMp4AudioUrl = resolvedCandidates.find((r) => r.mp4AudioUrl)?.mp4AudioUrl;
 
+      const trySaveVideoAttempt = async (
+        primaryUrl: string,
+        secondaryAudio: string | undefined,
+        actualLabel: string
+      ): Promise<{ filename: string; sizeBytes: number; actualFormatLabel: string } | null> => {
         const nativeResult = await saveNativeMediaToPublicDownloads({
           primaryUrl,
           secondaryAudioUrl: secondaryAudio,
@@ -1482,7 +1507,12 @@ export async function downloadTrackToLocalDevice(
           onProgress: (loadedBytes, totalBytes) => {
             const percent =
               totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
-            onProgress?.({ percent, loadedBytes, totalBytes });
+            onProgress?.({
+              percent,
+              loadedBytes,
+              totalBytes,
+              label: secondaryAudio ? `Saving & muxing ${actualLabel}…` : `Saving ${actualLabel}…`,
+            });
           },
         });
 
@@ -1491,14 +1521,72 @@ export async function downloadTrackToLocalDevice(
             percent: 100,
             loadedBytes: nativeResult.totalBytes,
             totalBytes: nativeResult.totalBytes,
+            label: `Saved ${actualLabel}`,
           });
           return {
             filename: targetFilename,
             sizeBytes: nativeResult.totalBytes,
-            actualFormatLabel: option.title,
+            actualFormatLabel: actualLabel,
           };
         }
         if (nativeResult.error) lastNativeErr = nativeResult.error;
+        return null;
+      };
+
+      const triedVideoKeys = new Set<string>();
+
+      // Pass 1: For 360p, prefer universal muxed itag=18 first (instant, zero muxing overhead, guaranteed A/V sync)
+      if (requestedRes === '360p') {
+        for (const cand of resolvedCandidates) {
+          if (!cand.muxed360Url) continue;
+          const key = `mux:${cand.muxed360Url}`;
+          if (triedVideoKeys.has(key)) continue;
+          triedVideoKeys.add(key);
+          const saved = await trySaveVideoAttempt(cand.muxed360Url, undefined, option.title);
+          if (saved) return saved;
+        }
+      }
+
+      // Pass 2: Try the EXACT requested resolution across ALL Innertube clients before considering lower pixels
+      for (const cand of resolvedCandidates) {
+        const adaptiveVideo = cand.videoStreams[requestedRes];
+        const mp4Audio = cand.mp4AudioUrl || bestGlobalMp4AudioUrl;
+        if (!adaptiveVideo?.url || !mp4Audio) continue;
+        const key = `${adaptiveVideo.url}|${mp4Audio}`;
+        if (triedVideoKeys.has(key)) continue;
+        triedVideoKeys.add(key);
+        const saved = await trySaveVideoAttempt(adaptiveVideo.url, mp4Audio, option.title);
+        if (saved) return saved;
+      }
+
+      // Pass 3: Try nearest available MP4 resolution across ALL clients if requested pixels aren't published or all blocked
+      for (const resKey of fallbackResOrder) {
+        if (resKey === requestedRes) continue;
+        const fallbackLabel = `MP4 (${resKey} fallback)`;
+        for (const cand of resolvedCandidates) {
+          const adaptiveVideo = cand.videoStreams[resKey];
+          const mp4Audio = cand.mp4AudioUrl || bestGlobalMp4AudioUrl;
+          if (!adaptiveVideo?.url || !mp4Audio) continue;
+          const key = `${adaptiveVideo.url}|${mp4Audio}`;
+          if (triedVideoKeys.has(key)) continue;
+          triedVideoKeys.add(key);
+          const saved = await trySaveVideoAttempt(adaptiveVideo.url, mp4Audio, fallbackLabel);
+          if (saved) return saved;
+        }
+      }
+
+      // Pass 4: Universal muxed 360p (itag=18) fallback for any resolution
+      for (const cand of resolvedCandidates) {
+        if (!cand.muxed360Url) continue;
+        const key = `mux:${cand.muxed360Url}`;
+        if (triedVideoKeys.has(key)) continue;
+        triedVideoKeys.add(key);
+        const saved = await trySaveVideoAttempt(
+          cand.muxed360Url,
+          undefined,
+          requestedRes === '360p' ? option.title : 'Fast (360p fallback)'
+        );
+        if (saved) return saved;
       }
 
       if (resolved && !lastNativeErr) {
@@ -1518,6 +1606,110 @@ export async function downloadTrackToLocalDevice(
     const adaptiveAudioCandidates = audioCandidates.filter((c) => !c.isMuxedFallback);
     const muxedAudioCandidates = audioCandidates.filter((c) => c.isMuxedFallback);
 
+    const targetMp3Kbps = normalizeMp3Bitrate(option.estimatedBitrateKbps);
+    const mp3Filename = sanitizeDownloadFilename(track.title, track.artist, 'mp3');
+
+    const tryDownloadAndConvertToMp3OnDevice = async (
+      audioUrl: string,
+      alreadyMp3: boolean
+    ): Promise<
+      { filename: string; sizeBytes: number; actualFormatLabel: string } | 'download_failed' | null
+    > => {
+      if (!hasNativeMediaDownloadBridge() || !hasNativePublicUploadBridge()) {
+        return null;
+      }
+      if (alreadyMp3) {
+        return tryNativeSaveMusic(audioUrl, 'mp3', `Classic MP3 (${targetMp3Kbps}K)`);
+      }
+
+      onProgress?.({ percent: 6, loadedBytes: 0, label: 'Fetching original audio…' });
+      const cached = await downloadToCacheNative(audioUrl, (loadedBytes, totalBytes) => {
+        const dlPct =
+          totalBytes > 0 ? Math.min(48, Math.round((loadedBytes / totalBytes) * 48)) : 28;
+        onProgress?.({
+          percent: dlPct,
+          loadedBytes,
+          totalBytes: totalBytes > 0 ? totalBytes : undefined,
+          label: 'Fetching original audio…',
+        });
+      });
+
+      if (!cached.ok || cached.totalBytes <= 4096) {
+        if (cached.error) lastNativeErr = cached.error;
+        return 'download_failed';
+      }
+
+      const sourceBytes = readCachedDownloadBytes(cached.requestId, cached.totalBytes);
+      if (!sourceBytes || sourceBytes.byteLength <= 4096) {
+        return 'download_failed';
+      }
+
+      try {
+        onProgress?.({
+          percent: 50,
+          loadedBytes: sourceBytes.byteLength,
+          totalBytes: sourceBytes.byteLength,
+          label: `Converting to MP3 (${targetMp3Kbps}K)…`,
+        });
+        const mp3Bytes = await convertAudioBytesToMp3(sourceBytes, targetMp3Kbps, (encPct) => {
+          const mapped = Math.min(91, 50 + Math.round((encPct / 100) * 41));
+          onProgress?.({
+            percent: mapped,
+            loadedBytes: sourceBytes.byteLength,
+            totalBytes: sourceBytes.byteLength,
+            label: `Converting to MP3 (${targetMp3Kbps}K)… ${encPct}%`,
+          });
+        });
+
+        if (mp3Bytes.byteLength > 4096) {
+          onProgress?.({
+            percent: 93,
+            loadedBytes: 0,
+            totalBytes: mp3Bytes.byteLength,
+            label: 'Embedding cover art…',
+          });
+          const saved = await saveNativeBytesToPublicDownloads({
+            bytes: mp3Bytes,
+            fileName: mp3Filename,
+            mimeType: 'audio/mpeg',
+            title: track.title || 'Track',
+            artist: track.artist || 'Unknown Artist',
+            album: track.album || 'kaGO.PIaY',
+            artworkUrl,
+            onProgress: (loadedBytes, totalBytes) => {
+              const savePct =
+                totalBytes > 0 ? Math.min(99, 93 + Math.round((loadedBytes / totalBytes) * 6)) : 96;
+              onProgress?.({
+                percent: savePct,
+                loadedBytes,
+                totalBytes,
+                label: 'Embedding cover art…',
+              });
+            },
+          });
+          if (saved.ok && saved.totalBytes > 4096) {
+            onProgress?.({
+              percent: 100,
+              loadedBytes: saved.totalBytes,
+              totalBytes: saved.totalBytes,
+              label: 'Saved MP3 with cover art',
+            });
+            return {
+              filename: mp3Filename,
+              sizeBytes: saved.totalBytes,
+              actualFormatLabel: `Classic MP3 (${targetMp3Kbps}K)`,
+            };
+          }
+          if (saved.error) lastNativeErr = saved.error;
+        }
+      } catch (convErr) {
+        if (!lastNativeErr && convErr instanceof Error && convErr.message) {
+          lastNativeErr = convErr.message;
+        }
+      }
+      return null;
+    };
+
     if (wantsMp3) {
       // Only prefer a third-party MP3 ahead of the real YouTube stream when it is an EXACT title+artist+duration match
       const exactAudiusUrl = await resolveBrowserAudiusMirrorUrl(track, { exactOnly: true });
@@ -1536,21 +1728,33 @@ export async function downloadTrackToLocalDevice(
         if (saved) return saved;
       }
 
-      // Real original full-length YouTube audio across all Innertube clients (adaptive first, then muxed itag=18 fallback)
+      // Snaptube-style engine: download the REAL original YouTube audio across all Innertube clients,
+      // convert it on-device to genuine MP3 at the exact chosen bitrate, and embed its YouTube thumbnail!
       for (const candidate of adaptiveAudioCandidates) {
-        const nativeExt = candidate.ext === 'mp3' ? 'mp3' : 'm4a';
+        const isAlreadyMp3 = candidate.ext === 'mp3';
+        if (hasNativePublicUploadBridge() && hasNativeMediaDownloadBridge()) {
+          const converted = await tryDownloadAndConvertToMp3OnDevice(candidate.url, isAlreadyMp3);
+          if (converted === 'download_failed') continue;
+          if (converted) return converted;
+        }
+        const nativeExt = isAlreadyMp3 ? 'mp3' : 'm4a';
         const saved = await tryNativeSaveMusic(
           candidate.url,
           nativeExt,
-          nativeExt === 'mp3' ? 'Classic MP3 (Artwork Embedded)' : 'M4A 128K (MP3 encoder offline)'
+          nativeExt === 'mp3' ? 'Classic MP3 (Artwork Embedded)' : 'M4A 128K (Direct)'
         );
         if (saved) return saved;
       }
       for (const candidate of muxedAudioCandidates) {
+        if (hasNativePublicUploadBridge() && hasNativeMediaDownloadBridge()) {
+          const converted = await tryDownloadAndConvertToMp3OnDevice(candidate.url, false);
+          if (converted === 'download_failed') continue;
+          if (converted) return converted;
+        }
         const saved = await tryNativeSaveMusic(
           candidate.url,
           'mp4',
-          'MP4 Audio (MP3 encoder offline)'
+          'MP4 Audio (Direct)'
         );
         if (saved) return saved;
       }
@@ -1558,14 +1762,32 @@ export async function downloadTrackToLocalDevice(
       // Final fallback only if all YouTube clients failed: strictly verified SoundCloud/Audius mirrors
       const verifiedScMirror = await resolveNativeSoundCloudMirror(track, 'mp3');
       if (verifiedScMirror?.audioUrl) {
-        const saved = await tryNativeSaveMusic(
-          verifiedScMirror.audioUrl,
-          verifiedScMirror.audioExt,
-          verifiedScMirror.audioExt === 'mp3'
-            ? 'Classic MP3 (Artwork Embedded)'
-            : 'M4A 160K (MP3 encoder offline)'
-        );
-        if (saved) return saved;
+        let scDownloadFailed = false;
+        if (
+          verifiedScMirror.audioExt !== 'mp3' &&
+          hasNativePublicUploadBridge() &&
+          hasNativeMediaDownloadBridge()
+        ) {
+          const converted = await tryDownloadAndConvertToMp3OnDevice(
+            verifiedScMirror.audioUrl,
+            false
+          );
+          if (converted === 'download_failed') {
+            scDownloadFailed = true;
+          } else if (converted) {
+            return converted;
+          }
+        }
+        if (!scDownloadFailed) {
+          const saved = await tryNativeSaveMusic(
+            verifiedScMirror.audioUrl,
+            verifiedScMirror.audioExt,
+            verifiedScMirror.audioExt === 'mp3'
+              ? 'Classic MP3 (Artwork Embedded)'
+              : 'M4A 160K (Direct)'
+          );
+          if (saved) return saved;
+        }
       }
 
       const verifiedAudiusUrl = await resolveBrowserAudiusMirrorUrl(track);
