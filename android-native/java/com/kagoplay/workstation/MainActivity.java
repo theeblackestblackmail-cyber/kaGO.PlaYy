@@ -1418,11 +1418,20 @@ public class MainActivity extends BridgeActivity {
     }
 
     private static HttpURLConnection openMediaConnection(String urlString, String userAgent) throws Exception {
+        return openMediaConnection(urlString, userAgent, null);
+    }
+
+    private static HttpURLConnection openMediaConnection(
+        String urlString,
+        String userAgent,
+        String rangeHeader
+    ) throws Exception {
         String current = urlString;
         for (int hops = 0; hops < 6; hops++) {
             if (!isAllowedDownloadMediaUrl(current)) {
                 throw new Exception("Redirect target host not permitted.");
             }
+            String lower = current.toLowerCase(Locale.US);
             URL url = new URL(current);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(12000);
@@ -1431,6 +1440,15 @@ public class MainActivity extends BridgeActivity {
             conn.setRequestMethod("GET");
             conn.setRequestProperty("User-Agent", userAgent);
             conn.setRequestProperty("Accept", "*/*");
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            if (lower.contains("googlevideo.com")
+                && (lower.contains("c=mweb") || lower.contains("c=tvhtml5"))) {
+                conn.setRequestProperty("Origin", "https://www.youtube.com");
+                conn.setRequestProperty("Referer", "https://www.youtube.com/");
+            }
+            if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                conn.setRequestProperty("Range", rangeHeader);
+            }
             int status = conn.getResponseCode();
             if (status == HttpURLConnection.HTTP_MOVED_PERM
                 || status == HttpURLConnection.HTTP_MOVED_TEMP
@@ -1604,6 +1622,134 @@ public class MainActivity extends BridgeActivity {
         return written;
     }
 
+    private long downloadGoogleVideoChunkedRange(
+        String urlString,
+        String userAgent,
+        File destFile,
+        String requestIdForProgress,
+        long progressOffset,
+        long knownCombinedTotal
+    ) throws Exception {
+        final long chunkSize = 1024L * 1024L;
+        final int maxChunks = 512;
+        long totalLength = -1L;
+        long written = 0L;
+        long lastEmitMs = 0L;
+
+        try (FileOutputStream out = new FileOutputStream(destFile)) {
+            byte[] buf = new byte[32768];
+            for (int chunkIndex = 0; chunkIndex < maxChunks; chunkIndex++) {
+                long start = written;
+                long end = totalLength > 0
+                    ? Math.min(totalLength - 1L, start + chunkSize - 1L)
+                    : start + chunkSize - 1L;
+                if (totalLength > 0 && start >= totalLength) {
+                    break;
+                }
+                String rangeHeader = "bytes=" + start + "-" + end;
+                HttpURLConnection chunkConn;
+                try {
+                    chunkConn = openMediaConnection(urlString, userAgent, rangeHeader);
+                } catch (Exception ex) {
+                    String msg = ex.getMessage() != null ? ex.getMessage() : "";
+                    if (written >= 4096L && msg.contains("HTTP 416")) {
+                        break;
+                    }
+                    throw ex;
+                }
+
+                long chunkBytes = 0L;
+                int statusCode;
+                try {
+                    statusCode = chunkConn.getResponseCode();
+                    String contentType = chunkConn.getContentType();
+                    if (contentType != null && contentType.toLowerCase(Locale.US).contains("text/html")) {
+                        throw new Exception("Upstream returned a web page instead of media.");
+                    }
+                    String contentRange = chunkConn.getHeaderField("Content-Range");
+                    if (contentRange != null) {
+                        int slashIdx = contentRange.lastIndexOf('/');
+                        if (slashIdx >= 0 && slashIdx + 1 < contentRange.length()) {
+                            String totalStr = contentRange.substring(slashIdx + 1).trim();
+                            if (!"*".equals(totalStr)) {
+                                try {
+                                    long parsedTotal = Long.parseLong(totalStr);
+                                    if (parsedTotal > 0L) {
+                                        totalLength = parsedTotal;
+                                    }
+                                } catch (NumberFormatException ignored) {
+                                }
+                            }
+                        }
+                    } else if (statusCode == HttpURLConnection.HTTP_OK && chunkIndex == 0) {
+                        String lenHeader = chunkConn.getHeaderField("Content-Length");
+                        if (lenHeader != null) {
+                            try {
+                                long parsedLen = Long.parseLong(lenHeader.trim());
+                                if (parsedLen > 0L) {
+                                    totalLength = parsedLen;
+                                }
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+
+                    long effectiveTotal = knownCombinedTotal > 0 ? knownCombinedTotal : totalLength;
+                    try (InputStream in = chunkConn.getInputStream()) {
+                        int read;
+                        while ((read = in.read(buf)) != -1) {
+                            out.write(buf, 0, read);
+                            written += read;
+                            chunkBytes += read;
+                            if (requestIdForProgress != null) {
+                                long now = System.currentTimeMillis();
+                                if (now - lastEmitMs >= 180L) {
+                                    lastEmitMs = now;
+                                    emitDownloadProgress(
+                                        requestIdForProgress,
+                                        progressOffset + written,
+                                        effectiveTotal
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    chunkConn.disconnect();
+                }
+
+                if (chunkBytes <= 0L) {
+                    break;
+                }
+                if (statusCode == HttpURLConnection.HTTP_OK) {
+                    break;
+                }
+                if (totalLength > 0 && written >= totalLength) {
+                    break;
+                }
+                if (totalLength <= 0 && chunkBytes < chunkSize) {
+                    break;
+                }
+            }
+            out.flush();
+        } catch (Exception ex) {
+            if (destFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                destFile.delete();
+            }
+            throw ex;
+        }
+
+        if (written < 4096L) {
+            throw new Exception("Downloaded media file was empty or incomplete.");
+        }
+        if (requestIdForProgress != null) {
+            long effectiveTotal = knownCombinedTotal > 0 ? knownCombinedTotal : written;
+            emitDownloadProgress(requestIdForProgress, progressOffset + written, effectiveTotal);
+        }
+        return written;
+    }
+
     private long downloadUrlToFile(
         String urlString,
         File destFile,
@@ -1612,7 +1758,25 @@ public class MainActivity extends BridgeActivity {
         long knownCombinedTotal
     ) throws Exception {
         String userAgent = resolveMediaUserAgent(urlString);
-        HttpURLConnection conn = openMediaConnection(urlString, userAgent);
+        HttpURLConnection conn;
+        try {
+            conn = openMediaConnection(urlString, userAgent, null);
+        } catch (Exception openEx) {
+            String msg = openEx.getMessage() != null ? openEx.getMessage() : "";
+            boolean isGoogleVideo = urlString != null
+                && urlString.toLowerCase(Locale.US).contains("googlevideo.com");
+            if (isGoogleVideo && (msg.contains("HTTP 403") || msg.contains("HTTP 416"))) {
+                return downloadGoogleVideoChunkedRange(
+                    urlString,
+                    userAgent,
+                    destFile,
+                    requestIdForProgress,
+                    progressOffset,
+                    knownCombinedTotal
+                );
+            }
+            throw openEx;
+        }
         try {
             String effectiveUrl = conn.getURL() != null ? conn.getURL().toString() : urlString;
             String contentType = conn.getContentType();

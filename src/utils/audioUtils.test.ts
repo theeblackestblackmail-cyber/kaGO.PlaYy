@@ -3921,3 +3921,335 @@ test('zero-copy Android folder picker streams batches without copying bytes, bui
   assert.ok(setupSrc.includes('127.0.0.1'));
 });
 
+test('download pipeline rejects wrong-artist SoundCloud tracks like TRIPP97, recovers from HTTP 403 across Innertube clients, and protects real YouTube audio', async () => {
+  const { readFileSync } = await import('node:fs');
+  const {
+    downloadTrackToAppStorage,
+    downloadTrackToLocalDevice,
+    isExactAudioMirrorMatch,
+    rankVerifiedAudioMirrorCandidates,
+  } = await import('./streamDownloads');
+
+  // 1. Live SoundCloud poison tracks returned for "Wakadinali Blow Deluxe" (284s) MUST ALL be rejected
+  const poisonCandidates = [
+    {
+      title: '[DELUXE] blow my cup (Prod. KrainSound)',
+      artist: 'TRIPP97',
+      durationSec: 275,
+      streamUrl: 'https://api-v2.soundcloud.com/media/wrong-tripp97',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Blow me Kisses (feat. SirBwoy) - Wakadinali',
+      artist: 'recipe4dizaster',
+      durationSec: 201,
+      streamUrl: 'https://api-v2.soundcloud.com/media/wrong-kisses-201',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Blow me Kisses (feat. SirBwoy) - Wakadinali',
+      artist: 'recipe4dizaster',
+      durationSec: 280,
+      streamUrl: 'https://api-v2.soundcloud.com/media/wrong-kisses-280',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Blow It Down (Deluxe)',
+      artist: 'Wakadinali',
+      durationSec: 284,
+      streamUrl: 'https://api-v2.soundcloud.com/media/wrong-it-down',
+      provider: 'soundcloud' as const,
+    },
+    {
+      title: 'Blow Out',
+      artist: 'Wakadinali',
+      durationSec: 284,
+      streamUrl: 'https://api-v2.soundcloud.com/media/wrong-blow-out',
+      provider: 'soundcloud' as const,
+    },
+  ];
+
+  assert.equal(
+    rankVerifiedAudioMirrorCandidates(poisonCandidates, 'Blow Deluxe', 'Wakadinali', 284).length,
+    0,
+    'Every unrelated/wrong-artist SoundCloud result must be rejected'
+  );
+
+  // Genuine studio match still passes strict mirror ranking
+  const goodMatch = rankVerifiedAudioMirrorCandidates(
+    [
+      ...poisonCandidates,
+      {
+        title: 'Blow - Wakadinali',
+        artist: 'Wakadinali',
+        durationSec: 270,
+        streamUrl: 'https://api-v2.soundcloud.com/media/real-blow',
+        provider: 'soundcloud' as const,
+      },
+    ],
+    '"Blow" Deluxe',
+    'Wakadinali',
+    285
+  );
+  assert.equal(goodMatch.length, 1);
+  assert.equal(goodMatch[0].streamUrl, 'https://api-v2.soundcloud.com/media/real-blow');
+
+  // isExactAudioMirrorMatch allows exact master only
+  assert.equal(
+    isExactAudioMirrorMatch(
+      {
+        title: 'Blow',
+        artist: 'Wakadinali',
+        durationSec: 284,
+        streamUrl: 'https://api.audius.co/v1/tracks/exact/stream',
+        provider: 'audius',
+      },
+      'Blow Deluxe',
+      'Wakadinali',
+      284
+    ),
+    true
+  );
+  assert.equal(
+    isExactAudioMirrorMatch(
+      poisonCandidates[0],
+      'Blow Deluxe',
+      'Wakadinali',
+      284
+    ),
+    false
+  );
+  assert.equal(
+    isExactAudioMirrorMatch(
+      {
+        title: 'Blow - Wakadinali',
+        artist: 'Wakadinali',
+        durationSec: 270,
+        streamUrl: 'https://api-v2.soundcloud.com/media/real-blow',
+        provider: 'soundcloud',
+      },
+      'Blow Deluxe',
+      'Wakadinali',
+      285
+    ),
+    false
+  );
+
+  // 2. End-to-end native APK download recovery: first Innertube client returns HTTP 403, second succeeds
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(ev: { detail?: unknown }) => void>>();
+  const emit = (name: string, detail: unknown) => {
+    listeners.get(name)?.forEach((fn) => fn({ detail }));
+  };
+  const savedUrls: string[] = [];
+  const fakeAudioPayload = new Uint8Array(8192).fill(7);
+  const fakeAudioBase64 = Buffer.from(fakeAudioPayload).toString('base64');
+
+  const mockTrack = {
+    id: 'yt-wEZZQIlXXrY',
+    title: 'Blow Deluxe',
+    artist: 'Wakadinali',
+    album: 'Victims of Madness',
+    duration: 284,
+    source: 'stream' as const,
+    youtubeId: 'wEZZQIlXXrY',
+    artworkUrl: 'https://i.ytimg.com/vi/wEZZQIlXXrY/hqdefault.jpg',
+    addedAt: 1,
+  };
+
+  (globalThis as { window?: unknown }).window = {
+    location: { protocol: 'https:', hostname: 'localhost' },
+    KaGoNative: {
+      fetchUrlAsync: (requestId: string, urlString: string) => {
+        setTimeout(() => {
+          let text = '';
+          if (urlString.includes('api.audius.co')) {
+            text = JSON.stringify({ data: [] });
+          } else if (urlString.includes('soundcloud.com/discover')) {
+            text = '<script src="https://a-v2.sndcdn.com/assets/app.js"></script>';
+          } else if (urlString.includes('a-v2.sndcdn.com/assets/app.js')) {
+            text = 'client_id:"12345678901234567890123456789012"';
+          } else if (urlString.includes('api-v2.soundcloud.com/search/tracks')) {
+            text = JSON.stringify({
+              collection: [
+                {
+                  title: '[DELUXE] blow my cup (Prod. KrainSound)',
+                  duration: 275000,
+                  full_duration: 275000,
+                  policy: 'ALLOW',
+                  streamable: true,
+                  user: { username: 'TRIPP97' },
+                  media: {
+                    transcodings: [
+                      {
+                        url: 'https://api-v2.soundcloud.com/media/wrong/stream',
+                        format: { protocol: 'progressive', mime_type: 'audio/mpeg' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            });
+          }
+          emit('kago-native-http', {
+            requestId,
+            ok: Boolean(text),
+            status: text ? 200 : 404,
+            bodyBase64: Buffer.from(text, 'utf8').toString('base64'),
+          });
+        }, 1);
+      },
+      fetchUrlPostAsync: (requestId: string, _urlString: string, body: string) => {
+        setTimeout(() => {
+          let payload: unknown = {};
+          if (body.includes('"IOS"')) {
+            payload = {
+              videoDetails: { lengthSeconds: '284' },
+              streamingData: {
+                adaptiveFormats: [
+                  {
+                    itag: 140,
+                    mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                    contentLength: '4500000',
+                    url: 'https://rr1.googlevideo.com/videoplayback?c=IOS&id=blocked403',
+                  },
+                ],
+              },
+            };
+          } else if (body.includes('"1.61.48"')) {
+            payload = {
+              videoDetails: { lengthSeconds: '284' },
+              streamingData: {
+                adaptiveFormats: [
+                  {
+                    itag: 140,
+                    mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                    contentLength: '4500000',
+                    url: 'https://rr2.googlevideo.com/videoplayback?c=ANDROID_VR&id=good200',
+                  },
+                ],
+              },
+            };
+          }
+          emit('kago-native-http', {
+            requestId,
+            ok: true,
+            status: 200,
+            bodyBase64: Buffer.from(JSON.stringify(payload), 'utf8').toString('base64'),
+          });
+        }, 1);
+      },
+      downloadMediaToCacheAsync: (requestId: string, urlString: string) => {
+        savedUrls.push(urlString);
+        setTimeout(() => {
+          if (urlString.includes('blocked403')) {
+            emit('kago-native-dl-done', {
+              requestId,
+              ok: false,
+              totalBytes: 0,
+              error: 'HTTP 403 downloading media',
+            });
+          } else {
+            emit('kago-native-dl-done', {
+              requestId,
+              ok: true,
+              totalBytes: fakeAudioPayload.byteLength,
+              error: '',
+            });
+          }
+        }, 2);
+      },
+      readCachedDownloadChunkBase64: (_requestId: string, offset: number, length: number) => {
+        if (offset >= fakeAudioPayload.byteLength) return '';
+        return Buffer.from(fakeAudioPayload.slice(offset, offset + length)).toString('base64');
+      },
+      clearCachedDownload: () => {},
+      saveMediaToPublicDownloadsAsync: () => {},
+      saveMediaToPublicDownloadsWithMetaAsync: (
+        requestId: string,
+        primaryUrl: string,
+        _secondaryAudioUrl: string,
+        _fileName: string,
+        _mimeType: string,
+        _title: string,
+        _artist: string,
+        _album: string,
+        artworkUrl: string
+      ) => {
+        savedUrls.push(`public:${primaryUrl}|art:${artworkUrl}`);
+        setTimeout(() => {
+          if (primaryUrl.includes('blocked403')) {
+            emit('kago-native-dl-done', {
+              requestId,
+              ok: false,
+              totalBytes: 0,
+              error: 'HTTP 403 downloading media',
+            });
+          } else {
+            emit('kago-native-dl-done', {
+              requestId,
+              ok: true,
+              totalBytes: fakeAudioPayload.byteLength,
+              error: '',
+            });
+          }
+        }, 2);
+      },
+    },
+    addEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name)!.add(fn);
+    },
+    removeEventListener: (name: string, fn: (ev: { detail?: unknown }) => void) => {
+      listeners.get(name)?.delete(fn);
+    },
+    setTimeout,
+    clearTimeout,
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('<html>offline</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    })) as typeof fetch;
+
+  try {
+    // Mode 1: App offline download skips HTTP 403 client and succeeds on second Innertube client
+    const appRes = await downloadTrackToAppStorage(mockTrack);
+    assert.equal(appRes.track.isAppDownload, true);
+    assert.equal(appRes.blob.size, fakeAudioPayload.byteLength);
+    assert.ok(savedUrls.some((u) => u.includes('blocked403')));
+    assert.ok(savedUrls.some((u) => u.includes('good200')));
+
+    // Mode 2: Local MP3 download refuses wrong TRIPP97 SoundCloud MP3 and saves real YouTube audio honestly labeled with thumbnail
+    savedUrls.length = 0;
+    const localRes = await downloadTrackToLocalDevice(mockTrack, 'mp3-160');
+    assert.ok(savedUrls.every((u) => !u.includes('soundcloud')));
+    assert.ok(
+      savedUrls.some(
+        (u) =>
+          u.includes('public:') &&
+          u.includes('good200') &&
+          u.includes('art:https://i.ytimg.com/vi/wEZZQIlXXrY/hqdefault.jpg')
+      )
+    );
+    assert.equal(localRes.filename, 'Wakadinali - Blow Deluxe.m4a');
+    assert.ok(localRes.actualFormatLabel.includes('MP3 encoder offline'));
+    assert.ok(fakeAudioBase64.length > 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+
+  // 3. Static audit of MainActivity.java chunked Range retry + untouched folder picker
+  const javaSrc = readFileSync('android-native/java/com/kagoplay/workstation/MainActivity.java', 'utf8');
+  assert.ok(javaSrc.includes('downloadGoogleVideoChunkedRange('));
+  assert.ok(javaSrc.includes('conn.setRequestProperty("Accept-Encoding", "identity")'));
+  assert.ok(javaSrc.includes('conn.setRequestProperty("Range", rangeHeader)'));
+  assert.ok(javaSrc.includes('conn.setRequestProperty("Origin", "https://www.youtube.com")'));
+  assert.ok(javaSrc.includes('conn.setRequestProperty("Referer", "https://www.youtube.com/")'));
+  assert.ok(javaSrc.includes('getLocalMediaBaseUrl()'));
+  assert.ok(javaSrc.includes('kago-native-folder-batch'));
+});
+
